@@ -1,221 +1,519 @@
 import type { Plugin } from '@opencode/plugin'
-import { parse, type ParseError } from 'jsonc-parser'
+import { parse, modify, applyEdits, type ParseError } from 'jsonc-parser'
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { enrollmentDirectory, normalizeHost, type Enrollment } from './enrollment.js'
+import { applyCredentials, type CredentialRecord, type Credential } from './sync-auth.js'
 
+const MiB = 1024 * 1024
+export const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
+const validDigest = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+export type FileEntry = {
+  path: string
+  sha256: string
+  size: number
+  binary?: boolean
+  skill?: string
+}
 export type ManagedSnapshot = {
   revision: number
-  files: Array<{ path: string; content: string }>
-  credentials: Array<{ provider: string; key: string }>
+  patterns: string[]
+  files: FileEntry[]
+  credentials?: Credential[]
+  force?: { path: string; sha256: string }[]
 }
+type FileRecord = { manifest: string; local: string; skill?: string }
+type RecordState = {
+  files: Record<string, FileRecord>
+  credentials: Record<string, CredentialRecord>
+}
+type SyncResult = { error: string | null; conflicts: FileEntry[] }
 
-type JsonObject = Record<string, unknown>
-
-const MAX_ENTRIES = 64
-const RESERVED_SEGMENT = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|auth|service)(?:\.|$)/i
-
-export function isSafeConfigPath(path: string): boolean {
-  if (path.length > 180 || !/\.jsonc?$/.test(path)) {
+function safePath(path: string, pattern = false): boolean {
+  if (
+    typeof path !== 'string' ||
+    Buffer.byteLength(path) > (pattern ? 256 : 512) ||
+    /[\p{Cc}<>:"\\|]/u.test(path) ||
+    (!pattern && /[?*]/.test(path))
+  )
     return false
+  const parts = path.split('/')
+  return (
+    parts.length <= 16 &&
+    parts.every((part) => {
+      const lower = part.toLowerCase()
+      return (
+        !!part &&
+        Buffer.byteLength(part) <= 128 &&
+        !part.startsWith(' ') &&
+        !/[. ]$/.test(part) &&
+        (!pattern || part === '**' || !part.includes('**')) &&
+        !['.git', 'node_modules', 'auth.json', 'auth.jsonc', 'service.json', '.env'].includes(
+          lower,
+        ) &&
+        !/^\.?osb/i.test(part) &&
+        !lower.includes('.osb-backup-') &&
+        !lower.includes('.osbplugin-backup-') &&
+        !/^(con|prn|aux|nul|conin\$|conout\$|com[1-9]|lpt[1-9])$/i.test(
+          part.split('.')[0].trimEnd(),
+        )
+      )
+    })
+  )
+}
+export const isSafeConfigPath = (path: string) => safePath(path)
+function matchSegment(pattern: string, value: string): boolean {
+  const chars = Array.from(value),
+    pat = Array.from(pattern)
+  let dp = new Array<boolean>(chars.length + 1).fill(false)
+  dp[0] = true
+  for (const ch of pat) {
+    const next = new Array<boolean>(chars.length + 1).fill(false)
+    for (let i = 0; i <= chars.length; i++)
+      next[i] =
+        ch === '*'
+          ? dp[i] || (i > 0 && next[i - 1])
+          : i > 0 && dp[i - 1] && (ch === '?' || ch === chars[i - 1])
+    dp = next
   }
-
-  return path.split('/').every((segment) => {
-    return (
-      /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(segment) &&
-      !segment.endsWith('.') &&
-      !/^osb/i.test(segment) &&
-      !RESERVED_SEGMENT.test(segment)
-    )
+  return dp[chars.length]
+}
+export function matches(path: string, patterns: string[]): boolean {
+  const parts = path.split('/')
+  return patterns.some((pattern) => {
+    let dp = new Array<boolean>(parts.length + 1).fill(false)
+    dp[0] = true
+    for (const segment of pattern.split('/')) {
+      const next = new Array<boolean>(parts.length + 1).fill(false)
+      for (let i = 0; i <= parts.length; i++)
+        next[i] =
+          segment === '**'
+            ? dp[i] || (i > 0 && next[i - 1])
+            : i > 0 && dp[i - 1] && matchSegment(segment, parts[i - 1])
+      dp = next
+    }
+    return dp[parts.length]
   })
 }
-
-function parseObject(content: string): JsonObject {
-  const errors: ParseError[] = []
-  const value = parse(content, errors, { allowTrailingComma: true })
-
-  if (errors.length > 0 || !value || Array.isArray(value) || typeof value !== 'object') {
-    throw new Error('Managed configuration must be a JSON object')
-  }
-
-  return value as JsonObject
+function validatePatterns(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 80 || !value.every((p) => safePath(p, true)))
+    throw new Error('invalid_patterns')
+  return value
 }
-
-async function statIfExists(path: string) {
+async function stat(path: string) {
   try {
     return await lstat(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return null
-    }
-    throw error
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw e
   }
 }
-
-function pluginName(entry: unknown): string {
-  if (typeof entry === 'string') {
-    return entry
+// Check every ancestor, including those above the configured root, before opening.
+async function safeDirectory(path: string, create = false): Promise<boolean> {
+  const full = resolve(path),
+    parent = dirname(full)
+  if (parent !== full && !(await safeDirectory(parent, create))) return false
+  let info = await stat(full)
+  if (!info && create) {
+    await mkdir(full, { mode: 0o700 }).catch((e) => {
+      if (e.code !== 'EEXIST') throw e
+    })
+    info = await stat(full)
   }
-  if (entry && typeof entry === 'object' && 'package' in entry) {
-    return String(entry.package)
-  }
-  return ''
+  if (!info) return false
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('unsafe directory')
+  return true
 }
-
-/** Matches `osbplugin`, `osbplugin@1`, `github:org/osbplugin#ref` and local paths. */
-function isBridgePlugin(entry: unknown): boolean {
-  return /(?:^|[\\/:])osbplugin(?:[@#\\/]|$)/i.test(pluginName(entry))
-}
-
-function preserveBridgePlugin(current: JsonObject, next: JsonObject): JsonObject {
-  const currentPlugins = Array.isArray(current.plugins) ? current.plugins : []
-  const bridgeEntries = currentPlugins.filter(isBridgePlugin)
-
-  if (bridgeEntries.length === 0) {
-    throw new Error('OpenCode config must already contain the osbplugin entry')
-  }
-
-  const nextPlugins = Array.isArray(next.plugins)
-    ? next.plugins.filter((entry) => !isBridgePlugin(entry))
-    : []
-  return { ...next, plugins: [...nextPlugins, ...bridgeEntries] }
-}
-
-async function ensureSafeParent(root: string, relativePath: string): Promise<string> {
-  const normalizedRoot = resolve(root)
-  await mkdir(normalizedRoot, { recursive: true, mode: 0o700 })
-
-  const rootStat = await lstat(normalizedRoot)
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new Error('OpenCode config directory is unsafe')
-  }
-
-  let parent = normalizedRoot
-  for (const segment of relativePath.split('/').slice(0, -1)) {
-    parent = join(parent, segment)
-    const parentStat = await statIfExists(parent)
-
-    if (!parentStat) {
-      await mkdir(parent, { mode: 0o700 })
-    } else if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
-      throw new Error('Managed configuration directory is unsafe')
-    }
-  }
-
-  return join(parent, relativePath.split('/').at(-1)!)
-}
-
-export async function writeManagedFile(
-  root: string,
-  relativePath: string,
-  content: string,
-): Promise<void> {
-  if (!isSafeConfigPath(relativePath)) {
-    throw new Error('Managed configuration path is unsafe')
-  }
-
-  const destination = await ensureSafeParent(root, relativePath)
-  const existing = await statIfExists(destination)
-  if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink > 1)) {
-    throw new Error('Managed configuration file is unsafe')
-  }
-
-  const previous = existing ? await readFile(destination, 'utf8') : null
-  let next = parseObject(content)
-
-  if (/^opencode\.jsonc?$/.test(relativePath)) {
-    next = preserveBridgePlugin(previous ? parseObject(previous) : {}, next)
-    content = `${JSON.stringify(next, null, 2)}\n`
-  }
-
-  if (previous === content) {
-    return
-  }
-
-  const temporary = join(dirname(destination), `.osb-${randomUUID()}.tmp`)
+async function safeRead(path: string, max = MiB): Promise<Buffer | null> {
+  if (!(await safeDirectory(dirname(path)))) return null
+  const info = await stat(path)
+  if (!info) return null
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new Error('unsafe file')
+  if (info.size > max) throw new Error('too_large')
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
   try {
-    if (previous !== null) {
-      await writeFile(`${destination}.osb-backup-${Date.now()}`, previous, {
-        mode: 0o600,
-        flag: 'wx',
-      })
+    const current = await handle.stat()
+    if (
+      !current.isFile() ||
+      current.nlink !== 1 ||
+      current.ino !== info.ino ||
+      current.dev !== info.dev
+    )
+      throw new Error('unsafe file')
+    const buffer = Buffer.alloc(max + 1)
+    let size = 0
+    while (size < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, size, buffer.length - size, null)
+      if (!bytesRead) break
+      size += bytesRead
     }
-    await writeFile(temporary, content, { mode: 0o600, flag: 'wx' })
-    await rename(temporary, destination)
+    if (size > max) throw new Error('too_large')
+    return buffer.subarray(0, size)
   } finally {
-    await unlink(temporary).catch(() => undefined)
+    await handle.close()
   }
 }
-
-function validateSnapshot(snapshot: ManagedSnapshot): void {
-  const valid =
-    Number.isSafeInteger(snapshot.revision) &&
-    Array.isArray(snapshot.files) &&
-    Array.isArray(snapshot.credentials) &&
-    snapshot.files.length <= MAX_ENTRIES &&
-    snapshot.credentials.length <= MAX_ENTRIES
-
-  if (!valid) {
-    throw new Error('Managed settings are invalid')
+export function fileEntry(path: string, data: Buffer): FileEntry {
+  let binary = data.subarray(0, 8192).includes(0)
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(data)
+  } catch {
+    binary = true
   }
-
-  for (const file of snapshot.files) {
-    if (
-      typeof file.path !== 'string' ||
-      typeof file.content !== 'string' ||
-      !isSafeConfigPath(file.path)
-    ) {
-      throw new Error('Managed file is invalid')
-    }
-    parseObject(file.content)
-  }
-
-  for (const credential of snapshot.credentials) {
-    if (
-      typeof credential.provider !== 'string' ||
-      typeof credential.key !== 'string' ||
-      !credential.key
-    ) {
-      throw new Error('Managed credential is invalid')
-    }
-  }
+  return { path, sha256: digest(data), size: data.length, binary }
 }
-
-const appliedCredentialHashes = new Map<string, string>()
-let applyQueue = Promise.resolve()
-
-export function applyManagedSettings(
-  ctx: Plugin.Context,
-  configRoot: string,
-  snapshot: ManagedSnapshot,
-  syncEnabled: boolean,
-): Promise<void> {
-  const task = applyQueue.then(async () => {
-    validateSnapshot(snapshot)
-
-    const hasManagedValues = snapshot.files.length > 0 || snapshot.credentials.length > 0
-    if (hasManagedValues && !syncEnabled) {
-      throw new Error('Managed settings are disabled for this OpenCode installation')
-    }
-
-    for (const file of snapshot.files) {
-      await writeManagedFile(configRoot, file.path, file.content)
-    }
-
-    for (const credential of snapshot.credentials) {
-      const keyHash = createHash('sha256').update(credential.key).digest('hex')
-      if (appliedCredentialHashes.get(credential.provider) === keyHash) {
+export async function scan(root: string, input: unknown) {
+  const patterns = validatePatterns(input),
+    files: FileEntry[] = [],
+    skipped: { path: string; reason: string }[] = []
+  let visited = 0,
+    bytes = 0
+  async function walk(dir: string, prefix: string) {
+    if (!(await safeDirectory(dir))) return
+    for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )) {
+      if (++visited > 20000) return
+      const path = prefix + entry.name
+      if (!safePath(path) || entry.isSymbolicLink()) continue
+      if (entry.isDirectory() && path.split('/').length < 16) {
+        await walk(join(dir, entry.name), path + '/')
         continue
       }
-
-      await ctx.integration.connect.key({
-        integrationID: credential.provider,
-        key: credential.key,
-      })
-      appliedCredentialHashes.set(credential.provider, keyHash)
+      if (!entry.isFile() || !matches(path, patterns)) continue
+      try {
+        const data = await safeRead(join(root, path))
+        if (!data) continue
+        if (files.length >= 1000 || bytes + data.length > 20 * MiB) {
+          if (skipped.length < 200) skipped.push({ path, reason: 'limit' })
+          continue
+        }
+        files.push(fileEntry(path, data))
+        bytes += data.length
+      } catch (e) {
+        if ((e as Error).message === 'too_large' && skipped.length < 200)
+          skipped.push({ path, reason: 'too_large' })
+      }
     }
+  }
+  await walk(resolve(root), '')
+  return { files, skipped }
+}
+export async function readPaths(root: string, paths: unknown) {
+  if (!Array.isArray(paths) || paths.length > 1000 || !paths.every(isSafeConfigPath))
+    throw new Error('invalid_paths')
+  const files = []
+  let bytes = 0
+  for (const path of new Set<string>(paths)) {
+    let data: Buffer | null
+    try {
+      data = await safeRead(join(root, path))
+    } catch {
+      continue
+    }
+    if (!data) continue
+    bytes += data.length
+    if (bytes > MiB) throw new Error('read_limit')
+    files.push({ ...fileEntry(path, data), base64: data.toString('base64') })
+  }
+  return { files }
+}
+function config(path: string) {
+  return /^opencode\.jsonc?$/i.test(path)
+}
+function parseObject(data: Buffer) {
+  const errors: ParseError[] = []
+  const value = parse(data.toString('utf8'), errors, { allowTrailingComma: true })
+  if (errors.length || !value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('invalid config')
+  return value as Record<string, unknown>
+}
+function bridge(entry: unknown) {
+  const name =
+    typeof entry === 'string'
+      ? entry
+      : entry && typeof entry === 'object' && 'package' in entry
+        ? entry.package
+        : ''
+  return typeof name === 'string' && /(?:^|[\\/:])osbplugin(?:[@#\\/]|$)/i.test(name)
+}
+function semanticObject(data: Buffer) {
+  const obj = parseObject(data)
+  if (Array.isArray(obj.plugins)) {
+    obj.plugins = obj.plugins.filter((p) => !bridge(p))
+    if (!(obj.plugins as unknown[]).length) delete obj.plugins
+  }
+  return obj
+}
+function semantic(path: string, data: Buffer) {
+  if (config(path)) {
+    try {
+      return digest(JSON.stringify(semanticObject(data)))
+    } catch {}
+  }
+  return digest(data)
+}
+function emptyConfig(path: string, data: Buffer) {
+  if (!config(path)) return false
+  try {
+    return Object.keys(semanticObject(data)).every((k) => k === '$schema')
+  } catch {
+    return false
+  }
+}
+function target(path: string, incoming: Buffer, old: Buffer | null) {
+  if (!config(path)) return incoming
+  const next = parseObject(incoming),
+    existing = old ? parseObject(old) : {}
+  const plugins = [
+    ...(Array.isArray(next.plugins) ? next.plugins.filter((p) => !bridge(p)) : []),
+    ...(Array.isArray(existing.plugins) ? existing.plugins.filter(bridge) : []),
+  ]
+  if (!plugins.length && !('plugins' in next)) return incoming
+  return Buffer.from(
+    applyEdits(
+      incoming.toString(),
+      modify(incoming.toString(), ['plugins'], plugins, {
+        formattingOptions: { insertSpaces: true, tabSize: 2, eol: '\n' },
+      }),
+    ),
+  )
+}
+async function atomic(path: string, data: Buffer) {
+  await safeDirectory(dirname(path), true)
+  const tmp = join(dirname(path), `.osb-${randomUUID()}.tmp`)
+  try {
+    await writeFile(tmp, data, { mode: 0o600, flag: 'wx' })
+    await rename(tmp, path)
+  } finally {
+    await unlink(tmp).catch(() => {})
+  }
+}
+async function backup(path: string, data: Buffer) {
+  await writeFile(`${path}.osb-backup-${Date.now()}-${randomUUID()}`, data, {
+    mode: 0o600,
+    flag: 'wx',
   })
-
-  applyQueue = task.catch(() => undefined)
+  const prefix = path.slice(dirname(path).length + 1) + '.osb-backup-'
+  const backups = (await readdir(dirname(path)))
+    .filter((n) => n.startsWith(prefix) && /^\d+-[a-f0-9-]+$/.test(n.slice(prefix.length)))
+    .sort()
+    .reverse()
+  for (const name of backups.slice(3)) {
+    const p = join(dirname(path), name),
+      s = await stat(p)
+    if (s?.isFile() && s.nlink === 1) await unlink(p)
+  }
+}
+async function replace(path: string, old: Buffer | null, data: Buffer | null) {
+  const now = await safeRead(path)
+  if ((now === null) !== (old === null) || (now && old && !now.equals(old)))
+    throw new Error('concurrent edit')
+  if (old) await backup(path, old)
+  if (data) await atomic(path, data)
+  else if (old) await unlink(path)
+}
+export async function writeManagedFile(root: string, path: string, content: string) {
+  if (!safePath(path)) throw new Error('unsafe path')
+  const old = await safeRead(join(root, path))
+  await replace(join(root, path), old, target(path, Buffer.from(content), old))
+}
+async function download(enrollment: Enrollment, file: FileEntry) {
+  try {
+    const response = await fetch(
+      new URL(`/api/sync/blobs/${file.sha256}`, normalizeHost(enrollment.host)),
+      {
+        headers: { Authorization: `Bearer ${enrollment.token}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(30000),
+      },
+    )
+    if (!response.ok || !response.body) throw new Error()
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let length = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        length += value.length
+        if (length > file.size) throw new Error()
+        chunks.push(value)
+      }
+    } finally {
+      await reader.cancel().catch(() => {})
+    }
+    const data = Buffer.concat(chunks)
+    if (data.length !== file.size || digest(data) !== file.sha256) throw new Error()
+    return data
+  } catch {
+    throw new Error('blob_fetch_failed')
+  }
+}
+function validate(frame: ManagedSnapshot) {
+  validatePatterns(frame.patterns)
+  if (
+    !Number.isSafeInteger(frame.revision) ||
+    frame.revision < 0 ||
+    !Array.isArray(frame.files) ||
+    frame.files.length > 3000
+  )
+    throw new Error('invalid frame')
+  let total = 0
+  const paths = new Set<string>()
+  for (const f of frame.files) {
+    const key = f.path?.toLowerCase()
+    if (
+      !safePath(f.path) ||
+      !validDigest(f.sha256) ||
+      !Number.isSafeInteger(f.size) ||
+      f.size < 0 ||
+      f.size > MiB ||
+      paths.has(key)
+    )
+      throw new Error('invalid manifest')
+    paths.add(key)
+    total += f.size
+  }
+  if (
+    total > 64 * MiB ||
+    (frame.force !== undefined &&
+      (!Array.isArray(frame.force) ||
+        frame.force.length > 3000 ||
+        !frame.force.every((f) => f && safePath(f.path) && validDigest(f.sha256))))
+  )
+    throw new Error('invalid manifest')
+}
+function recordKey(root: string, host: string) {
+  return digest(`${normalizeHost(host)}\n${resolve(root)}`)
+}
+export async function credentialRecords(
+  root: string,
+  host: string,
+): Promise<Record<string, CredentialRecord>> {
+  const data = await safeRead(
+    join(enrollmentDirectory(), `sync-${recordKey(root, host)}.json`),
+    4 * MiB,
+  )
+  return data ? (JSON.parse(data.toString()).credentials ?? {}) : {}
+}
+let queue = Promise.resolve<unknown>(undefined)
+export function applyManagedSettings(
+  ctx: Plugin.Context,
+  root: string,
+  frame: ManagedSnapshot,
+  enrollment: Enrollment,
+  syncAuth: boolean,
+): Promise<SyncResult> {
+  const task = queue.then(async () => {
+    const result: SyncResult = { error: null, conflicts: [] }
+    let changed = false
+    const key = digest(`${normalizeHost(enrollment.host)}\n${resolve(root)}`),
+      dir = resolve(enrollmentDirectory()),
+      record = join(dir, `sync-${key}.json`),
+      lock = join(dir, `sync-${digest(resolve(root))}.lock`)
+    let owned = false
+    try {
+      validate(frame)
+      await safeDirectory(dir, true)
+      const deadline = Date.now() + 30_000
+      while (!owned) {
+        try {
+          await writeFile(lock, String(process.pid), { flag: 'wx', mode: 0o600 })
+          owned = true
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+          const s = await stat(lock)
+          if (s && (!s.isFile() || s.nlink !== 1)) throw e
+          if (Date.now() >= deadline) throw e
+          // Do not steal a potentially active lock based solely on its age.
+          await new Promise((resolve) => setTimeout(resolve, 200))
+        }
+      }
+      const data = await safeRead(record, 4 * MiB)
+      const state: RecordState = { files: Object.create(null), credentials: Object.create(null) }
+      if (data) {
+        const previous = JSON.parse(data.toString())
+        for (const [p, v] of Object.entries(previous.files ?? {}))
+          if (safePath(p)) state.files[p] = v as FileRecord
+        Object.assign(state.credentials, previous.credentials ?? {})
+      }
+      const force = new Map((frame.force ?? []).map((f) => [f.path, f.sha256])),
+        present = new Set(frame.files.map((f) => f.path))
+      for (const f of frame.files) {
+        try {
+          const path = join(root, f.path),
+            old = await safeRead(path),
+            rec = state.files[f.path],
+            local = old && semantic(f.path, old)
+          if (old && rec?.manifest === f.sha256 && rec.local === local) continue
+          const incoming = await download(enrollment, f)
+          const next = target(f.path, incoming, old)
+          const nextHash = semantic(f.path, next)
+          if (
+            old &&
+            local !== nextHash &&
+            rec?.local !== local &&
+            !emptyConfig(f.path, old) &&
+            force.get(f.path) !== digest(old)
+          ) {
+            result.conflicts.push(fileEntry(f.path, old))
+            continue
+          }
+          if (!old || local !== nextHash) {
+            await replace(path, old, next)
+            changed = true
+          }
+          state.files[f.path] = { manifest: f.sha256, local: nextHash, skill: f.skill }
+        } catch (e) {
+          result.error =
+            (e as Error).message === 'blob_fetch_failed' ? 'blob_fetch_failed' : 'apply_failed'
+        }
+      }
+      for (const [p, rec] of Object.entries(state.files)) {
+        if (present.has(p)) continue
+        try {
+          if (config(p) || (!rec.skill && !matches(p, frame.patterns))) {
+            delete state.files[p]
+            continue
+          }
+          const path = join(root, p),
+            old = await safeRead(path)
+          if (old) {
+            if (semantic(p, old) !== rec.local && force.get(p) !== digest(old)) {
+              result.conflicts.push(fileEntry(p, old))
+              continue
+            }
+            await replace(path, old, null)
+            changed = true
+          }
+          delete state.files[p]
+        } catch {
+          result.error = 'apply_failed'
+        }
+      }
+      if (syncAuth && frame.credentials !== undefined) {
+        const err = await applyCredentials(ctx, frame.credentials, state.credentials)
+        result.error ??= err
+      }
+      // Keep existing credential bookkeeping when auth sync is not opted in, without interpreting it.
+      await atomic(record, Buffer.from(JSON.stringify(state)))
+    } catch {
+      result.error = 'apply_failed'
+    } finally {
+      if (owned) await unlink(lock).catch(() => {})
+    }
+    if (changed)
+      await Promise.allSettled(
+        [ctx.skill, ctx.agent, ctx.command, ctx.mcp, ctx.provider, ctx.model].map(async (domain) =>
+          domain.reload(),
+        ),
+      )
+    return result
+  })
+  queue = task.catch(() => {})
   return task
 }

@@ -31,11 +31,12 @@ of the previous file:
 }
 ```
 
-| Flag        | Effect                                                                    |
-| ----------- | ------------------------------------------------------------------------- |
-| `--sync`    | Let the manager replace managed OpenCode JSON files and provider API keys |
-| `--project` | Write `.opencode/opencode.jsonc` in the current directory instead         |
-| `--package` | Plugin spec to write, for example a local path while developing           |
+| Flag          | Effect                                                                |
+| ------------- | --------------------------------------------------------------------- |
+| `--sync`      | Allow managed files, GitHub skills and configuration pulls            |
+| `--sync-auth` | Also share provider and remote MCP credentials (global `--sync` only) |
+| `--project`   | Write `.opencode/opencode.jsonc` in the current directory instead     |
+| `--package`   | Plugin spec to write, for example a local path while developing       |
 
 ## Authorization
 
@@ -55,15 +56,24 @@ supports them. Sandbox containers enroll from `OSB_MANAGER_URL` and
 
 ## Managed settings
 
-The manager sends complete settings snapshots. The plugin writes only safe
-relative `.json` and `.jsonc` paths below the OpenCode config directory,
-creates a backup before replacing an existing file, and refuses symlinks, hard
-links, `auth.json`, and plugin-owned files. Removing a file from the manager
-does not delete it locally. The osbplugin entry in `opencode.json(c)` is
-always kept, so a snapshot cannot disconnect the client.
+Use **Settings** in OSB Manager 0.2 or later. Add custom paths like
+`oh-my-opencode-slim.jsonc` in Overview, or paste a GitHub `npx skills add`
+command under Skills. The plugin receives a manifest on connect and after each
+commit. It downloads and verifies the selected files, preserves the local
+bridge entry and asks for review before overwriting local edits. Removing a
+tracked file can remove its unchanged local copy, with a backup. Deselecting
+a group just stops managing it. New skills are registered with OpenCode;
+their own permissions and manual-invocation settings still apply.
 
-Provider credentials are applied through OpenCode's integration API.
-OpenCode's credential database and OAuth refresh tokens are not copied.
+Only enable sync for an administrator you trust: plugins and MCP commands
+can run code. With `--sync --sync-auth`, the administrator can also import
+saved API keys, OAuth access and refresh tokens, and external account metadata.
+This consent is stored locally per manager origin, outside synced files.
+To withdraw it, rerun the global install with `--sync` but without
+`--sync-auth`, then restart OpenCode. This does not revoke a login already
+shared with another machine. Revoke it at the provider if needed.
+OpenCode's database and service password are never uploaded. Shared refresh
+tokens can cause sign-outs; remote MCP servers need matching names and URLs.
 
 ## Remote control and GUI plugins
 

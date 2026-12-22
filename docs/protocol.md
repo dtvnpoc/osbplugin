@@ -46,8 +46,8 @@ per client; a new one replaces the old. Frames are JSON, at most 2 MB.
 
 | Direction        | Message                                                                 |
 | ---------------- | ----------------------------------------------------------------------- |
-| manager → plugin | `{ type: "settings", revision, files, credentials }`                    |
-| plugin → manager | `{ type: "settings_applied", revision, error }`                         |
+| manager → plugin | `{ type: "settings", revision, patterns, files, credentials, force }`   |
+| plugin → manager | `{ type: "settings_applied", revision, error, conflicts }`              |
 | manager → plugin | `{ type: "request", id, method, params }`                               |
 | plugin → manager | `{ type: "response", id, result }` or `{ type: "response", id, error }` |
 
@@ -110,13 +110,15 @@ There is no shell, PTY, file access or raw HTTP proxy.
 
 ## Settings sync
 
-Only with `sync` enabled. For each snapshot the plugin:
+The socket advertises `x-osb-plugin: 0.2.0`, `x-osb-sync: 1` when file sync is
+on and `x-osb-sync-auth: 1` only with additional local consent. Without file
+sync the manager sends no settings. Each frame includes a SHA-256 manifest,
+not raw files. The client downloads and verifies current blobs, backs up
+changes, preserves local bridge entries and reports conflicts. Force entries
+are bound to the exact local digest the administrator reviewed.
 
-1. Validates every path: relative, `.json`/`.jsonc`, below the OpenCode config
-   directory, not `auth.json` or `osb*`. Symlinks and hard links are refused.
-2. Writes `<file>.osb-backup-<timestamp>` before replacing an existing file.
-3. Replaces the whole file. In `opencode.json(c)` the osbplugin entry is kept.
-4. Applies provider keys with `ctx.integration.connect.key`.
-5. Reports `settings_applied` with the revision or a short error.
-
-Files removed from the snapshot are not deleted locally.
+The internal `sync.scan` and `sync.read` requests are scoped to the global
+OpenCode config directory. `sync.credentials` requires login sync. These
+methods are not part of the public RPC allowlist. See the manager's
+[sync specification](https://github.com/dtvnpoc/osbmanager/blob/main/docs/sync.md)
+for the full contract and limits.

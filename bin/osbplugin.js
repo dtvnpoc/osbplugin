@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { parse, modify, applyEdits } from 'jsonc-parser'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile, lstat, unlink } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -15,7 +16,10 @@ function usage() {
 
 Options:
   --host      Public origin of OSB Manager. Cloudflare Tunnel HTTPS origins are supported.
-  --sync      Allow the manager to replace managed OpenCode JSON files and provider keys.
+  --sync      Allow the manager to sync managed OpenCode configuration files.
+  --sync-auth Allow the manager to sync provider logins (requires --sync, global install only).
+              A global install without this flag revokes consent for this manager.
+              Restart OpenCode after changing consent; project installs never change consent.
   --project   Write .opencode/opencode.jsonc in the current directory instead of global config.
   --package   Plugin spec written to the config (default: ${DEFAULT_PACKAGE}).
 `)
@@ -62,6 +66,9 @@ function isOsbPlugin(entry) {
 
 async function install(args) {
   const host = normalizeHost(option(args, '--host'))
+  if (args.includes('--sync-auth') && (!args.includes('--sync') || args.includes('--project'))) {
+    throw new Error('--sync-auth requires --sync and a global installation')
+  }
   const pluginPackage = option(args, '--package') ?? DEFAULT_PACKAGE
   const file = args.includes('--project') ? projectConfigFile() : globalConfigFile()
   const original = existsSync(file)
@@ -97,6 +104,23 @@ async function install(args) {
   await writeFile(temporary, updated, { flag: 'wx' })
   await rename(temporary, file)
 
+  if (!args.includes('--project')) {
+    const dir = process.env.OSB_ENROLLMENT_DIR ?? join(homedir(), '.osbplugin')
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    const info = await lstat(dir)
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Unsafe enrollment directory')
+    const marker = join(dir, `sync-auth-${createHash('sha256').update(host).digest('hex')}.json`)
+    if (args.includes('--sync-auth')) {
+      const tmp = `${marker}.${randomUUID()}.tmp`
+      await writeFile(tmp, JSON.stringify({ origin: host }), { mode: 0o600, flag: 'wx' })
+      await rename(tmp, marker)
+    } else {
+      await unlink(marker).catch((error) => {
+        if (error.code !== 'ENOENT') throw error
+      })
+    }
+    console.log('Restart OpenCode to apply the login sync consent change.')
+  }
   console.log(`Configured ${pluginPackage} in ${file}`)
   console.log(
     'OpenCode reloads config automatically. If it is already open, use /reload if needed.',

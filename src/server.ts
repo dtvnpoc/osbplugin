@@ -12,7 +12,14 @@ import {
 } from './enrollment.js'
 import { callOpenCode } from './opencode-api.js'
 import { ManagerConnection, type AuthorizationPrompt, type ConnectionStatus } from './rpc.js'
-import { applyManagedSettings, type ManagedSnapshot } from './settings.js'
+import {
+  applyManagedSettings,
+  scan,
+  readPaths,
+  credentialRecords,
+  type ManagedSnapshot,
+} from './settings.js'
+import { authOptedIn, pullCredentials } from './sync-auth.js'
 
 const MAX_FRAME_BYTES = 2 * 1024 * 1024
 const MAX_RESPONSE_BYTES = MAX_FRAME_BYTES - 64 * 1024
@@ -84,29 +91,58 @@ export default Plugin.define({
       }
     }
 
-    async function handleSettings(frame: ManagedSnapshot): Promise<void> {
+    async function handleSettings(
+      frame: ManagedSnapshot,
+      enrollment: Enrollment,
+      current: WebSocket,
+      syncAuth: boolean,
+    ): Promise<void> {
+      if (!syncEnabled) return
       try {
-        await applyManagedSettings(ctx, configRoot(), frame, syncEnabled)
-        send({ type: 'settings_applied', revision: frame.revision, error: null })
-      } catch (error) {
-        console.error(
-          '[osbplugin] settings sync failed:',
-          error instanceof Error ? error.message : error,
-        )
-        send({ type: 'settings_applied', revision: frame.revision, error: 'apply_failed' })
+        const result = await applyManagedSettings(ctx, configRoot(), frame, enrollment, syncAuth)
+        if (socket === current)
+          send({ type: 'settings_applied', revision: frame.revision, ...result })
+      } catch {
+        if (socket === current)
+          send({
+            type: 'settings_applied',
+            revision: frame.revision,
+            error: 'apply_failed',
+            conflicts: [],
+          })
       }
     }
 
-    async function handleRequest(frame: {
-      id: string
-      method: string
-      params: Record<string, unknown>
-    }) {
+    async function handleRequest(
+      frame: {
+        id: string
+        method: string
+        params: Record<string, unknown>
+      },
+      current: WebSocket,
+      syncAuth: boolean,
+      enrollment: Enrollment,
+    ) {
       try {
-        const result = await callOpenCode(ctx, frame.method, frame.params ?? {})
+        const params = frame.params ?? {}
+        if (frame.method.startsWith('sync.')) {
+          if (!syncEnabled || (frame.method === 'sync.credentials' && !syncAuth)) {
+            if (socket === current) send({ type: 'response', id: frame.id, error: 'sync_disabled' })
+            return
+          }
+        }
+        const result =
+          frame.method === 'sync.scan'
+            ? await scan(configRoot(), params.patterns)
+            : frame.method === 'sync.read'
+              ? await readPaths(configRoot(), params.paths)
+              : frame.method === 'sync.credentials'
+                ? await pullCredentials(ctx, await credentialRecords(configRoot(), enrollment.host))
+                : await callOpenCode(ctx, frame.method, params)
         const response = JSON.stringify({ type: 'response', id: frame.id, result })
 
         // An oversized frame would make the manager drop this socket.
+        if (socket !== current) return
         if (Buffer.byteLength(response) > MAX_RESPONSE_BYTES) {
           send({ type: 'response', id: frame.id, error: 'response_too_large' })
           return
@@ -116,22 +152,27 @@ export default Plugin.define({
           socket.send(response)
         }
       } catch (error) {
-        console.error(
-          '[osbplugin] remote request failed:',
-          error instanceof Error ? error.message : error,
-        )
-        send({ type: 'response', id: frame.id, error: 'request_failed' })
+        if (socket === current)
+          send({
+            type: 'response',
+            id: frame.id,
+            error:
+              frame.method === 'sync.credentials' ? 'credentials_unavailable' : 'request_failed',
+          })
       }
     }
 
-    function connect(enrollment: Enrollment): void {
-      if (stopped) {
-        return
-      }
-
+    async function connect(enrollment: Enrollment): Promise<void> {
+      const syncAuth = await authOptedIn(enrollment.host, syncEnabled)
+      if (stopped) return
       setStatus({ state: 'connecting' })
       const current = new WebSocket(websocketUrl(enrollment.host), {
-        headers: { Authorization: `Bearer ${enrollment.token}` },
+        headers: {
+          Authorization: `Bearer ${enrollment.token}`,
+          'x-osb-plugin': '0.2.0',
+          ...(syncEnabled ? { 'x-osb-sync': '1' } : {}),
+          ...(syncAuth ? { 'x-osb-sync-auth': '1' } : {}),
+        },
         maxPayload: MAX_FRAME_BYTES,
         handshakeTimeout: 15_000,
       })
@@ -155,7 +196,7 @@ export default Plugin.define({
         }
 
         if (frame.type === 'settings') {
-          void handleSettings(frame as unknown as ManagedSnapshot)
+          void handleSettings(frame as unknown as ManagedSnapshot, enrollment, current, syncAuth)
         } else if (
           frame.type === 'request' &&
           typeof frame.id === 'string' &&
@@ -163,6 +204,9 @@ export default Plugin.define({
         ) {
           void handleRequest(
             frame as { id: string; method: string; params: Record<string, unknown> },
+            current,
+            syncAuth,
+            enrollment,
           )
         }
       })
