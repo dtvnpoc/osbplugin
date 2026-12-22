@@ -1,0 +1,122 @@
+# osbplugin protocol (OpenCode 2.6.7)
+
+How osbplugin talks to [OSB Manager](https://github.com/dtvnpoc/osbmanager).
+The manager's [protocol document](https://github.com/dtvnpoc/osbmanager/blob/main/docs/protocol.md)
+covers its HTTP API, admin authentication and sandboxes.
+
+```
+OpenCode ── osbplugin ──WSS──▶ manager ◀──HTTPS── admin browser
+```
+
+The plugin always connects out. It opens no ports, and the manager never
+connects back to the OpenCode machine.
+
+## Configuration
+
+| Source                                | Meaning                                             |
+| ------------------------------------- | --------------------------------------------------- |
+| plugin option `host`                  | Manager origin, for example `https://m.example.com` |
+| plugin option `sync` / `--sync`       | Allow settings sync (off by default)                |
+| `OSB_SYNC_CONFIG=1`                   | Same as `sync: true`                                |
+| `OSB_MANAGER_URL`, `OSB_CLIENT_TOKEN` | Pre-issued enrollment (sandbox containers)          |
+| `OSB_TRUST_INTERNAL_HTTP=1`           | Allow plain HTTP to a private manager address       |
+| `OSB_ENROLLMENT_DIR`                  | Token directory (default `~/.osbplugin`)            |
+
+Plain `http://` is refused except for `localhost`, `127.0.0.1`, `[::1]`, or
+with `OSB_TRUST_INTERNAL_HTTP=1`.
+
+## Enrollment (OAuth 2.0 device authorization, RFC 8628)
+
+1. `POST {host}/oauth/device/code` with `client_id=osbplugin`, `name` and
+   `location` (the OpenCode directory).
+2. The TUI shows `verification_uri_complete` and `user_code`. `/osb-auth`
+   reopens the dialog.
+3. The administrator approves or denies the device in the manager.
+4. The plugin polls `POST {host}/oauth/token` (honouring `interval` and
+   `slow_down`) until it receives a client token, then stores it per manager
+   and location with owner-only permissions.
+
+Device codes expire after 10 minutes. A revoked token makes the plugin
+discard it and ask for authorization again.
+
+## WebSocket
+
+`GET {host}/ws/client` with `Authorization: Bearer <client token>`. One socket
+per client; a new one replaces the old. Frames are JSON, at most 2 MB.
+
+| Direction        | Message                                                                 |
+| ---------------- | ----------------------------------------------------------------------- |
+| manager → plugin | `{ type: "settings", revision, files, credentials }`                    |
+| plugin → manager | `{ type: "settings_applied", revision, error }`                         |
+| manager → plugin | `{ type: "request", id, method, params }`                               |
+| plugin → manager | `{ type: "response", id, result }` or `{ type: "response", id, error }` |
+
+The plugin reconnects with exponential backoff from 1 s up to 60 s. Responses
+that would exceed the frame limit are replaced with a `response_too_large`
+error.
+
+## RPC methods
+
+The manager validates the method and the exact parameter keys before
+forwarding; the plugin validates them again. Each handler maps to OpenCode's
+plugin API (`ctx.session`, `ctx.permission`, `ctx.agent`, `ctx.model`,
+`ctx.plugin`, `ctx.rpc`, ...).
+
+| Method              | Params                                         | Result                             |
+| ------------------- | ---------------------------------------------- | ---------------------------------- |
+| `projects.list`     | `{}`                                           | `[{ id, name, directory }]`        |
+| `sessions.list`     | `{}`                                           | `[SessionSummary]`                 |
+| `sessions.get`      | `{ sessionID }`                                | `SessionInfo`                      |
+| `sessions.create`   | `{ title? }`                                   | `SessionSummary`                   |
+| `sessions.delete`   | `{ sessionID }`                                | `{}`                               |
+| `sessions.messages` | `{ sessionID }`                                | `[Message]` (last 200)             |
+| `sessions.prompt`   | `{ sessionID, text, delivery? }`               | `{ id }`                           |
+| `sessions.command`  | `{ sessionID, name, text? }`                   | `{}`                               |
+| `sessions.btw`      | `{ sessionID, text }`                          | `{ text, cost }`                   |
+| `sessions.compact`  | `{ sessionID }`                                | `{}`                               |
+| `sessions.rename`   | `{ sessionID, title? }`                        | `{ title }`                        |
+| `sessions.agent`    | `{ sessionID, agent }`                         | `{}`                               |
+| `sessions.model`    | `{ sessionID, providerID, modelID, variant? }` | `{}`                               |
+| `sessions.move`     | `{ sessionID, directory }`                     | `{}`                               |
+| `sessions.export`   | `{ sessionID }`                                | `{ session, messages }`            |
+| `sessions.abort`    | `{ sessionID }`                                | `{}`                               |
+| `permissions.list`  | `{ sessionID }`                                | `[{ id, action, resources }]`      |
+| `permissions.reply` | `{ sessionID, requestID, decision }`           | `{}`                               |
+| `forms.list`        | `{ sessionID }`                                | `[{ id, title, fields }]`          |
+| `forms.reply`       | `{ sessionID, formID, answer }`                | `{}`                               |
+| `forms.cancel`      | `{ sessionID, formID }`                        | `{}`                               |
+| `catalog.get`       | `{}`                                           | `Catalog`                          |
+| `config.reload`     | `{}`                                           | `{}`                               |
+| `plugins.list`      | `{}`                                           | `[PluginSummary]`                  |
+| `plugins.gui`       | `{ id }`                                       | `GuiBundle`                        |
+| `plugins.rpc`       | `{ rpcID, method, input? }`                    | `{ ok, output }` / `{ ok, error }` |
+
+- `delivery` is `steer` or `queue`. `decision` is `once`, `always` or
+  `reject`.
+- `sessions.btw` uses `ctx.session.generate`: a one-shot answer from the
+  session context that is not added to the transcript.
+- `PluginSummary` is `{ id, source, target?, version?, features, status,
+error? }` for non-builtin plugins other than osbplugin.
+- `GuiBundle` is `{ id, revision, directory, manifest, files }`. The plugin
+  finds the `./gui-experimental` export of an active GUI plugin in OpenCode's
+  install location (local path or `$XDG_CACHE_HOME/opencode/npm/...`), parses
+  `plugin.toml`, and returns the folder's source files. Symlinks are skipped;
+  at most 200 files and 2 MB. `revision` is a SHA-256 of the files.
+- `plugins.rpc` calls `ctx.rpc` for another plugin. Plugin failures come back
+  as `{ ok: false, error }`. Ids match `^[a-z0-9][a-z0-9._-]{0,63}$`, and
+  `osbplugin` is refused.
+
+There is no shell, PTY, file access or raw HTTP proxy.
+
+## Settings sync
+
+Only with `sync` enabled. For each snapshot the plugin:
+
+1. Validates every path: relative, `.json`/`.jsonc`, below the OpenCode config
+   directory, not `auth.json` or `osb*`. Symlinks and hard links are refused.
+2. Writes `<file>.osb-backup-<timestamp>` before replacing an existing file.
+3. Replaces the whole file. In `opencode.json(c)` the osbplugin entry is kept.
+4. Applies provider keys with `ctx.integration.connect.key`.
+5. Reports `settings_applied` with the revision or a short error.
+
+Files removed from the snapshot are not deleted locally.
