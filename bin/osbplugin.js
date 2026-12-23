@@ -56,6 +56,27 @@ function globalConfigFile() {
   return existsSync(jsonc) ? jsonc : json
 }
 
+// OpenCode merges opencode.json and opencode.jsonc, so a stale entry in the
+// other file would load a second, older copy of the plugin.
+async function removeFromSibling(file) {
+  const other = file.endsWith('.jsonc') ? file.slice(0, -1) : `${file}c`
+  if (!existsSync(other)) return
+  const text = await readFile(other, 'utf8')
+  const errors = []
+  const config = parse(text, errors, { allowTrailingComma: true })
+  if (errors.length || !Array.isArray(config?.plugins) || !config.plugins.some(isOsbPlugin)) return
+  const updated = applyEdits(
+    text,
+    modify(text, ['plugins'], config.plugins.filter((entry) => !isOsbPlugin(entry)), {
+      formattingOptions: { insertSpaces: true, tabSize: 2, eol: '\n' },
+    }),
+  )
+  const temporary = `${other}.${process.pid}.tmp`
+  await writeFile(temporary, updated, { flag: 'wx' })
+  await rename(temporary, other)
+  console.log(`Removed the old osbplugin entry from ${other}`)
+}
+
 function projectConfigFile() {
   const root = join(process.cwd(), '.opencode')
   const jsonc = join(root, 'opencode.jsonc')
@@ -121,6 +142,7 @@ async function install(args) {
   const temporary = `${file}.${process.pid}.tmp`
   await writeFile(temporary, updated, { flag: 'wx' })
   await rename(temporary, file)
+  await removeFromSibling(file)
 
   if (!args.includes('--project')) {
     const dir = process.env.OSB_ENROLLMENT_DIR ?? join(homedir(), '.osbplugin')
