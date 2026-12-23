@@ -65,6 +65,12 @@ tracked file can remove its unchanged local copy, with a backup. Deselecting
 a group just stops managing it. New skills are registered with OpenCode;
 their own permissions and manual-invocation settings still apply.
 
+The manager can also set MCP servers on, off or hidden per computer, and
+limit skills to some computers. Hidden servers are removed from OpenCode's
+list without touching your config files, including servers only in this
+computer's own config. The rules are kept locally, so they apply as soon as
+OpenCode starts.
+
 Only enable sync for an administrator you trust: plugins and MCP commands
 can run code. With `--sync --sync-auth`, the administrator can also import
 saved API keys, OAuth access and refresh tokens, and external account metadata.

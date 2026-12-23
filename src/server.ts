@@ -2,6 +2,7 @@ import { Plugin } from '@opencode/plugin'
 import { hostname, homedir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
+import { McpAccess } from './access.js'
 import { Channel, COMPRESSION_HEADER, MAX_MESSAGE_BYTES, supportedCodecs } from './compression.js'
 import { requestDeviceCode, waitForToken } from './device-flow.js'
 import {
@@ -18,6 +19,7 @@ import {
   scan,
   readPaths,
   credentialRecords,
+  digest,
   type ManagedSnapshot,
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
@@ -27,6 +29,15 @@ const MAX_RECONNECT_MS = 60_000
 
 function configRoot(): string {
   return join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'opencode')
+}
+
+/**
+ * Where synced files are written. A sandbox reads its config from the
+ * manager's read-only mount and is only sent skills limited to some
+ * computers; OpenCode also loads skills from `~/.agents/skills`.
+ */
+function syncRoot(): string {
+  return process.env.OSB_SHARED_CONFIG === '1' ? join(homedir(), '.agents') : configRoot()
 }
 
 function hostOption(options: Record<string, unknown>): string | null {
@@ -53,6 +64,8 @@ export default Plugin.define({
     let authorization: Promise<AuthorizationPrompt> | null = null
     let stopped = false
     const authAbort = new AbortController()
+    let mcpAccess: McpAccess | null = null
+    let mcpTransform: { dispose(): Promise<void> } | null = null
 
     const registration = await ctx.rpc.register(ManagerConnection, {
       status: async () => status,
@@ -97,7 +110,9 @@ export default Plugin.define({
     ): Promise<void> {
       if (!syncEnabled) return
       try {
-        const result = await applyManagedSettings(ctx, configRoot(), frame, enrollment, syncAuth)
+        // Older managers send no MCP rules; keep the saved ones then.
+        if (mcpAccess && 'mcp' in frame) await mcpAccess.update(ctx, frame.mcp)
+        const result = await applyManagedSettings(ctx, syncRoot(), frame, enrollment, syncAuth)
         if (socket === current)
           send({ type: 'settings_applied', revision: frame.revision, ...result })
       } catch {
@@ -135,7 +150,7 @@ export default Plugin.define({
             : frame.method === 'sync.read'
               ? await readPaths(configRoot(), params.paths)
               : frame.method === 'sync.credentials'
-                ? await pullCredentials(ctx, await credentialRecords(configRoot(), enrollment.host))
+                ? await pullCredentials(ctx, await credentialRecords(syncRoot(), enrollment.host))
                 : await callOpenCode(ctx, frame.method, params)
         const response = JSON.stringify({ type: 'response', id: frame.id, result })
 
@@ -166,9 +181,9 @@ export default Plugin.define({
       const ws = new WebSocket(websocketUrl(enrollment.host), {
         headers: {
           Authorization: `Bearer ${enrollment.token}`,
-          'x-osb-plugin': '0.2.1',
+          'x-osb-plugin': '0.2.2',
           [COMPRESSION_HEADER]: codecs.join(', '),
-          ...(syncEnabled ? { 'x-osb-sync': '1' } : {}),
+          ...(syncEnabled ? { 'x-osb-sync': '1', 'x-osb-access': '1' } : {}),
           ...(syncAuth ? { 'x-osb-sync-auth': '1' } : {}),
         },
         maxPayload: MAX_MESSAGE_BYTES,
@@ -260,6 +275,12 @@ export default Plugin.define({
 
     try {
       host = hostOption(ctx.options)
+      if (host && syncEnabled) {
+        // Apply saved MCP rules before OpenCode starts any server.
+        mcpAccess = new McpAccess(digest(`${host}\n${configRoot()}`))
+        await mcpAccess.load()
+        mcpTransform = await mcpAccess.register(ctx)
+      }
       if (host) {
         const enrollment = environmentEnrollment(location) ?? (await loadEnrollment(host, location))
         if (enrollment) {
@@ -282,6 +303,7 @@ export default Plugin.define({
         clearTimeout(reconnectTimer)
       }
       socket?.socket.close()
+      await mcpTransform?.dispose()
       await registration.dispose()
     }
   },

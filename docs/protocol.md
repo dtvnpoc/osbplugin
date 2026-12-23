@@ -130,12 +130,34 @@ There is no shell, PTY, file access or raw HTTP proxy.
 
 ## Settings sync
 
-The socket advertises `x-osb-plugin: 0.2.1`, `x-osb-sync: 1` when file sync is
-on and `x-osb-sync-auth: 1` only with additional local consent. Without file
+The socket advertises `x-osb-plugin: 0.2.2`, `x-osb-sync: 1` when file sync is
+on, `x-osb-access: 1` with it (the plugin applies access rules) and
+`x-osb-sync-auth: 1` only with additional local consent. Without file
 sync the manager sends no settings. Each frame includes a SHA-256 manifest,
 not raw files. The client downloads and verifies current blobs, backs up
 changes, preserves local bridge entries and reports conflicts. Force entries
 are bound to the exact local digest the administrator reviewed.
+
+### MCP access
+
+Frames carry `mcp`, the state of every MCP server with a rule for this
+computer: `on`, `off` (listed but not started) or `hidden` (not listed, never
+started). Servers without a rule keep their config. The rules work by name, so
+they also cover servers that are only in this computer's own config.
+
+- The plugin registers an MCP transform during setup that removes `hidden`
+  servers and sets `disabled` for the others. Config files are never written.
+- Rules are saved to `~/.osbplugin/mcp-<key>.json` and loaded during setup,
+  before OpenCode starts any server, so a hidden server stays off after a
+  restart even when the manager is unreachable.
+- `ctx.mcp.reload()` runs only when the rules change, so turning a server on
+  or off by hand lasts until a restart or a rule change.
+- A frame without `mcp` (an older manager) keeps the saved rules.
+
+Skills limited to some computers are simply left out of the other computers'
+frames. In a sandbox (`OSB_SHARED_CONFIG=1`) the config directory is the
+manager's read-only mount, which only holds skills every computer gets; limited
+skills are written to `~/.agents/skills`, which OpenCode also loads.
 
 The internal `sync.scan` and `sync.read` requests are scoped to the global
 OpenCode config directory. `sync.credentials` requires login sync. These

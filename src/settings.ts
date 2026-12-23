@@ -24,6 +24,8 @@ export type ManagedSnapshot = {
   files: FileEntry[]
   credentials?: Credential[]
   force?: { path: string; sha256: string }[]
+  /** MCP state for this computer by server name; see access.ts. */
+  mcp?: unknown
 }
 type FileRecord = { manifest: string; local: string; skill?: string }
 type RecordState = {
