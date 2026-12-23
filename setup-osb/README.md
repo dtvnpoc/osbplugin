@@ -6,13 +6,13 @@ Requires Node.js 20 or newer.
 After npm publication:
 
 ```sh
-npx setup-osb@0.2.5 --host https://manager.example.com --sync
+npx setup-osb@0.2.6 --host https://manager.example.com --sync
 ```
 
 Alternatively, without the npm registry, use the GitHub release tarball:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.5/setup-osb-0.2.5.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.6/setup-osb-0.2.6.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 `install` is optional. Add `--project` to configure the current project's `.opencode` directory rather than the global config. Global `--sync` also enables provider and MCP login sharing; add `--no-sync-auth` to keep logins local. See the [plugin README](https://github.com/dtvnpoc/osbplugin#readme) for details.

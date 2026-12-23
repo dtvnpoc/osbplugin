@@ -5,9 +5,11 @@ import { mkdir, readFile, readdir, rename, writeFile, lstat, unlink } from 'node
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import manifest from '../package.json' with { type: 'json' }
 
 // OpenCode installs plugins from npm specs or git specs like this one.
-const DEFAULT_PACKAGE = 'github:dtvnpoc/osbplugin#main'
+// Pin the release tag: OpenCode caches git specs, so a moving #main never upgrades.
+const DEFAULT_PACKAGE = `github:dtvnpoc/osbplugin#v${manifest.version}`
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 function usage() {
