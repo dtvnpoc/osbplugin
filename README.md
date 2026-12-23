@@ -1,4 +1,4 @@
-# osbplugin
+﻿# osbplugin
 
 OpenCode V2 plugin that connects an OpenCode location to
 [OSB Manager](https://github.com/dtvnpoc/osbmanager) through an outbound,
@@ -15,13 +15,13 @@ The standalone installer requires Node.js 20 or newer and has no npm dependencie
 After npm publication:
 
 ```sh
-npx setup-osb@0.2.4 --host https://manager.example.com --sync
+npx setup-osb@0.2.5 --host https://manager.example.com --sync
 ```
 
 For GitHub installation without the npm registry:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.4/setup-osb-0.2.4.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.5/setup-osb-0.2.5.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 The existing `npx github:dtvnpoc/osbplugin install --host ... --sync` command also works. For a direct script download (no npm dependency install):
@@ -33,8 +33,8 @@ node osb-install.mjs install --host https://manager.example.com --sync
 
 On Windows PowerShell use `curl.exe`. OpenCode still installs the plugin dependencies on first load.
 
-The command adds this entry to the global OpenCode config and keeps a backup
-of the previous file:
+The command adds this entry to the global OpenCode config. It keeps one backup
+of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 
 ```jsonc
 {
@@ -80,7 +80,9 @@ Use **Settings** in OSB Manager 0.2 or later. Add custom paths like
 command under Skills. The plugin receives a manifest on connect and after each
 commit. It downloads and verifies the selected files, preserves the local
 bridge entry and asks for review before overwriting local edits. Removing a
-tracked file can remove its unchanged local copy, with a backup. Deselecting
+tracked file can remove its unchanged local copy. Each overwritten file keeps
+only its latest backup in `~/.osbplugin/backups/`, and older `*.osb-backup-*`
+copies next to the config are deleted. Deselecting
 a group just stops managing it. New skills are registered with OpenCode;
 their own permissions and manual-invocation settings still apply.
 

@@ -313,26 +313,42 @@ async function atomic(path: string, data: Buffer) {
     await unlink(tmp).catch(() => {})
   }
 }
+const LEGACY_BACKUP = /^\.(osb-backup-\d+-[a-f0-9-]+|osbplugin-backup-\d+)$/
+/** Path of the single backup kept for a config file, outside the config folder. */
+export function backupPath(path: string) {
+  const full = resolve(path)
+  const name = full.slice(dirname(full).length + 1)
+  return join(enrollmentDirectory(), 'backups', `${digest(full).slice(0, 16)}-${name}`)
+}
+// Keep one backup per file in the enrollment folder and remove the
+// timestamped copies older versions left next to the config.
 async function backup(path: string, data: Buffer) {
-  await writeFile(`${path}.osb-backup-${Date.now()}-${randomUUID()}`, data, {
-    mode: 0o600,
-    flag: 'wx',
-  })
-  const prefix = path.slice(dirname(path).length + 1) + '.osb-backup-'
-  const backups = (await readdir(dirname(path)))
-    .filter((n) => n.startsWith(prefix) && /^\d+-[a-f0-9-]+$/.test(n.slice(prefix.length)))
-    .sort()
-    .reverse()
-  for (const name of backups.slice(3)) {
-    const p = join(dirname(path), name),
+  const target = backupPath(path)
+  await safeDirectory(dirname(target), true)
+  const tmp = `${target}.${randomUUID()}.tmp`
+  try {
+    await writeFile(tmp, data, { mode: 0o600, flag: 'wx' })
+    await rename(tmp, target)
+  } finally {
+    await unlink(tmp).catch(() => {})
+  }
+  await removeLegacyBackups(path)
+}
+export async function removeLegacyBackups(path: string) {
+  const dir = dirname(resolve(path)),
+    prefix = resolve(path).slice(dir.length + 1)
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    if (!name.startsWith(prefix) || !LEGACY_BACKUP.test(name.slice(prefix.length))) continue
+    const p = join(dir, name),
       s = await stat(p)
-    if (s?.isFile() && s.nlink === 1) await unlink(p)
+    if (s?.isFile() && s.nlink === 1) await unlink(p).catch(() => {})
   }
 }
 async function replace(path: string, old: Buffer | null, data: Buffer | null) {
   const now = await safeRead(path)
   if ((now === null) !== (old === null) || (now && old && !now.equals(old)))
     throw new Error('concurrent edit')
+  if (old && data && old.equals(data)) return
   if (old) await backup(path, old)
   if (data) await atomic(path, data)
   else if (old) await unlink(path)

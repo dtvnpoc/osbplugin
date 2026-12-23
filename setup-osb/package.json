@@ -1,6 +1,6 @@
-{
+﻿{
   "name": "setup-osb",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Standalone installer for the OSB Manager OpenCode plugin",
   "type": "module",
   "bin": {

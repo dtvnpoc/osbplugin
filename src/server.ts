@@ -1,4 +1,4 @@
-import { Plugin } from '@opencode/plugin'
+﻿import { Plugin } from '@opencode/plugin'
 import { hostname, homedir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
@@ -181,7 +181,7 @@ export default Plugin.define({
       const ws = new WebSocket(websocketUrl(enrollment.host), {
         headers: {
           Authorization: `Bearer ${enrollment.token}`,
-          'x-osb-plugin': '0.2.4',
+          'x-osb-plugin': '0.2.5',
           [COMPRESSION_HEADER]: codecs.join(', '),
           ...(syncEnabled ? { 'x-osb-sync': '1', 'x-osb-access': '1' } : {}),
           ...(syncAuth ? { 'x-osb-sync-auth': '1' } : {}),

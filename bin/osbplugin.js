@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { parse, modify, applyEdits } from 'jsonc-parser'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, writeFile, lstat, unlink } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, writeFile, lstat, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 // OpenCode installs plugins from npm specs or git specs like this one.
 const DEFAULT_PACKAGE = 'github:dtvnpoc/osbplugin#main'
@@ -103,8 +103,18 @@ async function install(args) {
   const updated = applyEdits(original, edits)
 
   await mkdir(dirname(file), { recursive: true })
-  if (existsSync(file)) {
-    await writeFile(`${file}.osbplugin-backup-${Date.now()}`, original, { flag: 'wx' })
+  if (existsSync(file) && updated !== original) {
+    // One backup per config file, kept outside the config folder.
+    const backups = join(process.env.OSB_ENROLLMENT_DIR ?? join(homedir(), '.osbplugin'), 'backups')
+    await mkdir(backups, { recursive: true, mode: 0o700 })
+    const full = resolve(file)
+    const name = `${createHash('sha256').update(full).digest('hex').slice(0, 16)}-${basename(full)}`
+    await writeFile(join(backups, name), original, { mode: 0o600 })
+  }
+  for (const name of await readdir(dirname(file))) {
+    const rest = name.startsWith(basename(file)) ? name.slice(basename(file).length) : ''
+    if (/^\.(osb-backup-\d+-[a-f0-9-]+|osbplugin-backup-\d+)$/.test(rest))
+      await unlink(join(dirname(file), name)).catch(() => {})
   }
   const temporary = `${file}.${process.pid}.tmp`
   await writeFile(temporary, updated, { flag: 'wx' })
