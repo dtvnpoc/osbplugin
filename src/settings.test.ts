@@ -26,6 +26,8 @@ test('accepts only safe paths inside the config root', () => {
 
 test('preserves the bridge plugin and backs up opencode config', async () => {
   const root = await mkdtemp(join(tmpdir(), 'osbplugin-'))
+  const previous = process.env.OSB_ENROLLMENT_DIR
+  process.env.OSB_ENROLLMENT_DIR = join(root, '.enroll')
   try {
     await writeFile(
       join(root, 'opencode.json'),
@@ -47,6 +49,8 @@ test('preserves the bridge plugin and backs up opencode config', async () => {
       { package: 'osbplugin', options: { host: 'https://example.com' } },
     ])
   } finally {
+    if (previous === undefined) delete process.env.OSB_ENROLLMENT_DIR
+    else process.env.OSB_ENROLLMENT_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })
