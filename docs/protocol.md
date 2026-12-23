@@ -85,8 +85,8 @@ plugin API (`ctx.session`, `ctx.permission`, `ctx.agent`, `ctx.model`,
 | Method              | Params                                         | Result                             |
 | ------------------- | ---------------------------------------------- | ---------------------------------- |
 | `projects.list`     | `{}`                                           | `[{ id, name, directory }]`        |
-| `projects.add` | `{ directory }` | `{ id, name, directory }` |
-| `sessions.search` | `{ query?, directory?, cursor? }` | `{ sessions: SessionSummary[], next: string | null }` |
+| `projects.add` | `{ directory, create?: boolean }` | `{ id, name, directory }` |
+| `sessions.search` | `{ query?, directory?, cursor? }` | `{ sessions: SessionSummary[], next: string or null }` |
 | `sessions.list`     | `{}`                                           | `[SessionSummary]`                 |
 | `sessions.get`      | `{ sessionID }`                                | `SessionInfo`                      |
 | `sessions.create`   | `{ title?, directory? }`                                   | `SessionSummary`                   |
@@ -166,3 +166,5 @@ OpenCode config directory. `sync.credentials` requires login sync. These
 methods are not part of the public RPC allowlist. See the manager's
 [sync specification](https://github.com/dtvnpoc/osbmanager/blob/main/docs/sync.md)
 for the full contract and limits.
+
+`projects.add` opens an absolute path on the connected computer through OpenCode `/api/location`. Set `create: true` (osbplugin 0.2.4+) to create the directory and missing parents first. Existing directories are reused without overwriting files. No Git repository is initialized.

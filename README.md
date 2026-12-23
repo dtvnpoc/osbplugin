@@ -10,11 +10,21 @@ Built for OpenCode 2.6.7 (`@opencode/plugin` 2.6.7).
 
 ## Install
 
+The standalone installer requires Node.js 20 or newer and has no npm dependencies:
+
+After npm publication:
+
 ```sh
-npx github:dtvnpoc/osbplugin install --host https://manager.example.com --sync
+npx setup-osb@0.2.4 --host https://manager.example.com --sync
 ```
 
-For a faster installer (no npm dependency install), download the standalone script and run it with Node:
+For GitHub installation without the npm registry:
+
+```sh
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.4/setup-osb-0.2.4.tgz -- setup-osb --host https://manager.example.com --sync
+```
+
+The existing `npx github:dtvnpoc/osbplugin install --host ... --sync` command also works. For a direct script download (no npm dependency install):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dtvnpoc/osbplugin/main/bin/install.mjs -o osb-install.mjs
@@ -44,7 +54,7 @@ of the previous file:
 | ------------- | --------------------------------------------------------------------- |
 | `--sync`      | Allow managed files, GitHub skills and configuration pulls            |
 | `--no-sync-auth` | Keep provider and MCP logins local (global `--sync` otherwise shares them) |
-| `--project`   | Write the current project?s `.opencode` config instead     |
+| `--project`   | Write the current project's `.opencode` config instead     |
 | `--package`   | Plugin spec to write, for example a local path while developing       |
 
 ## Authorization
@@ -121,4 +131,4 @@ To test against a local manager, point OpenCode at your checkout:
 node bin/osbplugin.js install --host http://127.0.0.1:8080 --package "$PWD"
 ```
 
-To regenerate the dependency-free installer bundle after editing the CLI, run `npm run build:installer`; commit `bin/install.mjs` alongside the source.
+To regenerate the dependency-free installer after editing the CLI, run `npm run build:installer`; commit `bin/install.mjs` and the generated files in `setup-osb/` alongside the source. Run `npm pack ./setup-osb` to create the release tarball.

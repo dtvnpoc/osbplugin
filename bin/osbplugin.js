@@ -12,7 +12,7 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 function usage() {
   console.log(`Usage:
-  npx github:dtvnpoc/osbplugin install --host https://example.com [--sync] [--project]
+  npx setup-osb [install] --host https://example.com [--sync] [--project]
 
 Options:
   --host      Public origin of OSB Manager. Cloudflare Tunnel HTTPS origins are supported.
@@ -137,11 +137,11 @@ async function install(args) {
 const args = process.argv.slice(2)
 if (args.includes('--help') || args.includes('-h')) {
   usage()
-} else if (args[0] !== 'install') {
+} else if (args[0] && args[0] !== 'install' && !args[0].startsWith('--')) {
   usage()
   process.exitCode = 1
 } else {
-  install(args.slice(1)).catch((error) => {
+  install(args[0] === 'install' ? args.slice(1) : args).catch((error) => {
     console.error(error instanceof Error ? error.message : 'Installation failed')
     process.exitCode = 1
   })

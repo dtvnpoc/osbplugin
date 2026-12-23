@@ -20,6 +20,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build:installer
-      - run: git diff --exit-code -- bin/install.mjs
+      - run: git diff --exit-code -- bin/install.mjs setup-osb/install.mjs setup-osb/jsonc-parser.LICENSE.md
+      - run: npm pack ./setup-osb --dry-run
       - run: npm run check
       - run: npm test

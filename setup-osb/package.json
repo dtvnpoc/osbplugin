@@ -1,0 +1,16 @@
+{
+  "name": "setup-osb",
+  "version": "0.2.4",
+  "description": "Standalone installer for the OSB Manager OpenCode plugin",
+  "type": "module",
+  "bin": {
+    "setup-osb": "./install.mjs"
+  },
+  "files": ["install.mjs", "jsonc-parser.LICENSE.md"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dtvnpoc/osbplugin.git",
+    "directory": "setup-osb"
+  },
+  "engines": { "node": ">=20" }
+}

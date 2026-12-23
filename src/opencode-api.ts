@@ -1,5 +1,6 @@
 import type { Plugin } from '@opencode/plugin'
-import { isAbsolute } from 'node:path'
+import { mkdir, stat } from 'node:fs/promises'
+import { isAbsolute, resolve } from 'node:path'
 import { ownServer } from './sync-auth.js'
 import { locateGuiManifest, readGuiBundle, type PluginSource } from './plugin-gui.js'
 
@@ -537,8 +538,14 @@ const handlers: Record<string, Handler> = {
   },
 
   async 'projects.add'(_ctx, params) {
-    const directory = requiredText(params, 'directory', 4096)
-    if (!isAbsolute(directory)) throw new Error('Expected an absolute directory on this computer')
+    const path = requiredText(params, 'directory', 4096)
+    if (!isAbsolute(path) || /[\x00-\x1f\x7f]/.test(path))
+      throw new Error('Expected an absolute directory on this computer')
+    if (params.create !== undefined && typeof params.create !== 'boolean')
+      throw new Error('Invalid create option')
+    const directory = resolve(path)
+    if (params.create === true) await mkdir(directory, { recursive: true })
+    if (!(await stat(directory)).isDirectory()) throw new Error('Expected a directory')
     const info = await localGet<{ directory: string; project: { id: string; canonical: string } }>(
       '/api/location',
       directory,

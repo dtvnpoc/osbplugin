@@ -1,6 +1,6 @@
 {
   "name": "osbplugin",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Connect OpenCode V2 to an OSB Manager over an outbound authenticated WebSocket.",
   "type": "module",
   "bin": {
@@ -21,7 +21,7 @@
   "scripts": {
     "check": "tsc --noEmit && tsc -p gui/tsconfig.json --noEmit",
     "test": "tsx --test src/*.test.ts",
-    "build:installer": "esbuild bin/osbplugin.js --bundle --platform=node --main-fields=module,main --format=esm --minify --outfile=bin/install.mjs"
+    "build:installer": "esbuild bin/osbplugin.js --bundle --platform=node --main-fields=module,main --format=esm --minify --outfile=bin/install.mjs && node -e \"require('node:fs').copyFileSync('bin/install.mjs', 'setup-osb/install.mjs'); require('node:fs').copyFileSync('bin/jsonc-parser.LICENSE.md', 'setup-osb/jsonc-parser.LICENSE.md')\""
   },
   "dependencies": {
     "@opencode/plugin": "2.6.7",
