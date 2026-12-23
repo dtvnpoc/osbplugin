@@ -2,6 +2,7 @@ import { Plugin } from '@opencode/plugin'
 import { hostname, homedir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
+import { Channel, COMPRESSION_HEADER, MAX_MESSAGE_BYTES, supportedCodecs } from './compression.js'
 import { requestDeviceCode, waitForToken } from './device-flow.js'
 import {
   environmentEnrollment,
@@ -21,8 +22,7 @@ import {
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-const MAX_FRAME_BYTES = 2 * 1024 * 1024
-const MAX_RESPONSE_BYTES = MAX_FRAME_BYTES - 64 * 1024
+const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 const MAX_RECONNECT_MS = 60_000
 
 function configRoot(): string {
@@ -47,7 +47,7 @@ export default Plugin.define({
     const syncEnabled = ctx.options.sync === true || process.env.OSB_SYNC_CONFIG === '1'
     let host: string | null = null
     let status: ConnectionStatus = { state: 'unconfigured' }
-    let socket: WebSocket | null = null
+    let socket: Channel | null = null
     let reconnectTimer: NodeJS.Timeout | null = null
     let reconnectDelay = 1_000
     let authorization: Promise<AuthorizationPrompt> | null = null
@@ -86,15 +86,13 @@ export default Plugin.define({
     }
 
     function send(value: unknown): void {
-      if (socket?.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify(value))
-      }
+      socket?.send(value)
     }
 
     async function handleSettings(
       frame: ManagedSnapshot,
       enrollment: Enrollment,
-      current: WebSocket,
+      current: Channel,
       syncAuth: boolean,
     ): Promise<void> {
       if (!syncEnabled) return
@@ -119,7 +117,7 @@ export default Plugin.define({
         method: string
         params: Record<string, unknown>
       },
-      current: WebSocket,
+      current: Channel,
       syncAuth: boolean,
       enrollment: Enrollment,
     ) {
@@ -141,16 +139,14 @@ export default Plugin.define({
                 : await callOpenCode(ctx, frame.method, params)
         const response = JSON.stringify({ type: 'response', id: frame.id, result })
 
-        // An oversized frame would make the manager drop this socket.
+        // The limit applies before compression; the manager drops this socket
+        // on an oversized message.
         if (socket !== current) return
         if (Buffer.byteLength(response) > MAX_RESPONSE_BYTES) {
           send({ type: 'response', id: frame.id, error: 'response_too_large' })
           return
         }
-
-        if (socket?.readyState === WebSocket.OPEN) {
-          socket.send(response)
-        }
+        current.sendText(response)
       } catch (error) {
         if (socket === current)
           send({
@@ -166,35 +162,33 @@ export default Plugin.define({
       const syncAuth = await authOptedIn(enrollment.host, syncEnabled)
       if (stopped) return
       setStatus({ state: 'connecting' })
-      const current = new WebSocket(websocketUrl(enrollment.host), {
+      const codecs = supportedCodecs()
+      const ws = new WebSocket(websocketUrl(enrollment.host), {
         headers: {
           Authorization: `Bearer ${enrollment.token}`,
-          'x-osb-plugin': '0.2.0',
+          'x-osb-plugin': '0.2.1',
+          [COMPRESSION_HEADER]: codecs.join(', '),
           ...(syncEnabled ? { 'x-osb-sync': '1' } : {}),
           ...(syncAuth ? { 'x-osb-sync-auth': '1' } : {}),
         },
-        maxPayload: MAX_FRAME_BYTES,
+        maxPayload: MAX_MESSAGE_BYTES,
         handshakeTimeout: 15_000,
       })
+      const current = new Channel(ws, codecs)
       socket = current
 
-      current.on('open', () => {
+      ws.on('upgrade', (response) => current.accept(response.headers[COMPRESSION_HEADER]))
+
+      ws.on('open', () => {
         reconnectDelay = 1_000
         setStatus({ state: 'connected' })
       })
 
-      current.on('message', (data, isBinary) => {
-        if (isBinary) {
-          return
-        }
+      ws.on('message', (data, isBinary) => current.receive(data, isBinary, handleFrame))
 
-        let frame: Record<string, unknown>
-        try {
-          frame = JSON.parse(data.toString()) as Record<string, unknown>
-        } catch {
-          return
-        }
-
+      function handleFrame(value: unknown): void {
+        if (!value || typeof value !== 'object') return
+        const frame = value as Record<string, unknown>
         if (frame.type === 'settings') {
           void handleSettings(frame as unknown as ManagedSnapshot, enrollment, current, syncAuth)
         } else if (
@@ -209,16 +203,16 @@ export default Plugin.define({
             enrollment,
           )
         }
-      })
+      }
 
-      current.on('unexpected-response', (_request, response) => {
+      ws.on('unexpected-response', (_request, response) => {
         if (response.statusCode === 401) {
           setStatus({ state: 'unauthenticated', message: 'Authorization was revoked' })
           stopped = true
         }
       })
 
-      current.on('close', () => {
+      ws.on('close', () => {
         if (socket === current) {
           socket = null
         }
@@ -228,7 +222,7 @@ export default Plugin.define({
         }
       })
 
-      current.on('error', () => undefined)
+      ws.on('error', () => undefined)
     }
 
     async function startAuthorization(managerHost: string): Promise<AuthorizationPrompt> {
@@ -287,7 +281,7 @@ export default Plugin.define({
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
       }
-      socket?.close()
+      socket?.socket.close()
       await registration.dispose()
     }
   },

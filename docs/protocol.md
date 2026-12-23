@@ -52,8 +52,28 @@ per client; a new one replaces the old. Frames are JSON, at most 2 MB.
 | plugin → manager | `{ type: "response", id, result }` or `{ type: "response", id, error }` |
 
 The plugin reconnects with exponential backoff from 1 s up to 60 s. Responses
-that would exceed the frame limit are replaced with a `response_too_large`
-error.
+that would exceed the 2 MB limit, measured before compression, are replaced
+with a `response_too_large` error.
+
+### Compression
+
+The plugin offers the codecs its runtime supports in a request header, best
+first: `x-osb-compression: zstd-stream, zlib-stream`. Node before 22.15 has no
+zstd and offers only `zlib-stream`. The manager answers with the best codec
+both sides support in the same response header, or omits it to keep the
+socket uncompressed. zstd wins because it compresses better and faster.
+
+With a codec, each direction keeps one compression stream for the whole
+connection, like Discord's `zlib-stream`. A binary frame is one JSON message
+compressed as the next flushed chunk of that stream (`ZSTD_e_flush` for zstd,
+`Z_SYNC_FLUSH` for zlib). Later messages reuse the history, so repeated keys
+and paths cost little. zstd uses level 3 with a 256 KiB window, and decoders
+accept up to 1 MiB.
+
+Text frames are always plain JSON. Both sides send messages under 512 bytes
+as text, and everything as text without a codec. A binary frame that fails to
+decompress, or expands past 2 MB, closes the socket; the plugin reconnects
+with a fresh stream.
 
 ## RPC methods
 
@@ -110,7 +130,7 @@ There is no shell, PTY, file access or raw HTTP proxy.
 
 ## Settings sync
 
-The socket advertises `x-osb-plugin: 0.2.0`, `x-osb-sync: 1` when file sync is
+The socket advertises `x-osb-plugin: 0.2.1`, `x-osb-sync: 1` when file sync is
 on and `x-osb-sync-auth: 1` only with additional local consent. Without file
 sync the manager sends no settings. Each frame includes a SHA-256 manifest,
 not raw files. The client downloads and verifies current blobs, backs up
