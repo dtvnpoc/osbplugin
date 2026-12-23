@@ -11,8 +11,17 @@ Built for OpenCode 2.6.7 (`@opencode/plugin` 2.6.7).
 ## Install
 
 ```sh
-npx github:dtvnpoc/osbplugin install --host https://manager.example.com
+npx github:dtvnpoc/osbplugin install --host https://manager.example.com --sync
 ```
+
+For a faster installer (no npm dependency install), download the standalone script and run it with Node:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dtvnpoc/osbplugin/main/bin/install.mjs -o osb-install.mjs
+node osb-install.mjs install --host https://manager.example.com --sync
+```
+
+On Windows PowerShell use `curl.exe`. OpenCode still installs the plugin dependencies on first load.
 
 The command adds this entry to the global OpenCode config and keeps a backup
 of the previous file:
@@ -24,7 +33,7 @@ of the previous file:
       "package": "github:dtvnpoc/osbplugin#main",
       "options": {
         "host": "https://manager.example.com",
-        "sync": false,
+        "sync": true,
       },
     },
   ],
@@ -34,13 +43,13 @@ of the previous file:
 | Flag          | Effect                                                                |
 | ------------- | --------------------------------------------------------------------- |
 | `--sync`      | Allow managed files, GitHub skills and configuration pulls            |
-| `--sync-auth` | Also share provider and remote MCP credentials (global `--sync` only) |
-| `--project`   | Write `.opencode/opencode.jsonc` in the current directory instead     |
+| `--no-sync-auth` | Keep provider and MCP logins local (global `--sync` otherwise shares them) |
+| `--project`   | Write the current project?s `.opencode` config instead     |
 | `--package`   | Plugin spec to write, for example a local path while developing       |
 
 ## Authorization
 
-When the plugin is not authorized, the OpenCode TUI asks whether to connect.
+In Desktop, enable the OSB Manager GUI extension and choose **Connect to OSB Manager** in the command palette (`/osb-auth`). In TUI, the plugin asks whether to connect.
 Choosing **Authorize** shows a manager URL and an OAuth device code. Open the
 URL, compare the code, and approve the device in OSB Manager. Run `/osb-auth`
 to reopen the dialog.
@@ -65,6 +74,8 @@ tracked file can remove its unchanged local copy, with a backup. Deselecting
 a group just stops managing it. New skills are registered with OpenCode;
 their own permissions and manual-invocation settings still apply.
 
+The manager stores only strict `opencode.json`; local clients retain their existing JSON or JSONC filename. Update to 0.2.3 before syncing the new format.
+
 The manager can also set MCP servers on, off or hidden per computer, and
 limit skills to some computers. Hidden servers are removed from OpenCode's
 list without touching your config files, including servers only in this
@@ -72,11 +83,10 @@ computer's own config. The rules are kept locally, so they apply as soon as
 OpenCode starts.
 
 Only enable sync for an administrator you trust: plugins and MCP commands
-can run code. With `--sync --sync-auth`, the administrator can also import
+can run code. With global `--sync`, the administrator can also import
 saved API keys, OAuth access and refresh tokens, and external account metadata.
 This consent is stored locally per manager origin, outside synced files.
-To withdraw it, rerun the global install with `--sync` but without
-`--sync-auth`, then restart OpenCode. This does not revoke a login already
+To withdraw it, rerun the global install with `--sync --no-sync-auth`, then restart OpenCode. This does not revoke a login already
 shared with another machine. Revoke it at the provider if needed.
 OpenCode's database and service password are never uploaded. Shared refresh
 tokens can cause sign-outs; remote MCP servers need matching names and URLs.
@@ -110,3 +120,5 @@ To test against a local manager, point OpenCode at your checkout:
 ```sh
 node bin/osbplugin.js install --host http://127.0.0.1:8080 --package "$PWD"
 ```
+
+To regenerate the dependency-free installer bundle after editing the CLI, run `npm run build:installer`; commit `bin/install.mjs` alongside the source.

@@ -158,3 +158,66 @@ test('manifest conflicts require exact raw hash and scoped records', async () =>
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('canonical main config uses the existing local JSONC filename', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'osb-canonical-'))
+  const oldDir = process.env.OSB_ENROLLMENT_DIR
+  const bytes = Buffer.from('{"model":"test/new","plugins":["other"]}')
+  const server = createServer((_req, res) => res.end(bytes))
+  try {
+    process.env.OSB_ENROLLMENT_DIR = join(root, 'records')
+    const config = join(root, 'config')
+    await mkdir(config)
+    const jsonc = join(config, 'opencode.jsonc')
+    const old =
+      '// local comment\n{"plugins":[{"package":"osbplugin","options":{"host":"https://example.com"}}],"model":"test/old",}'
+    await writeFile(jsonc, old)
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const address = server.address()
+    assert(address && typeof address !== 'string')
+    const enrollment = {
+      host: `http://127.0.0.1:${address.port}`,
+      token: 'fake',
+      clientId: 'fake',
+      location: root,
+    }
+    const domain = { reload: async () => {} }
+    const ctx = {
+      skill: domain,
+      agent: domain,
+      command: domain,
+      mcp: domain,
+      provider: domain,
+      model: domain,
+    } as unknown as Plugin.Context
+    const frame = {
+      revision: 1,
+      patterns: ['opencode.json', 'opencode.jsonc'],
+      files: [fileEntry('opencode.json', bytes)],
+    }
+    const result = await applyManagedSettings(ctx, config, frame, enrollment, false)
+    assert.equal(result.error, null)
+    assert.equal(result.conflicts[0].path, 'opencode.jsonc')
+    assert.equal(result.conflicts[0].sha256, digest(old))
+    const applied = await applyManagedSettings(
+      ctx,
+      config,
+      { ...frame, force: result.conflicts },
+      enrollment,
+      false,
+    )
+    assert.equal(applied.error, null)
+    assert.deepEqual(applied.conflicts, [])
+    const saved = JSON.parse(await readFile(jsonc, 'utf8'))
+    assert.equal(saved.model, 'test/new')
+    assert.equal(saved.plugins[1].package, 'osbplugin')
+    await assert.rejects(readFile(join(config, 'opencode.json')), { code: 'ENOENT' })
+    assert.equal((await applyManagedSettings(ctx, config, frame, enrollment, false)).error, null)
+  } finally {
+    if (oldDir === undefined) delete process.env.OSB_ENROLLMENT_DIR
+    else process.env.OSB_ENROLLMENT_DIR = oldDir
+    server.closeAllConnections()
+    await new Promise<void>((r) => server.close(() => r()))
+    await rm(root, { recursive: true, force: true })
+  }
+})

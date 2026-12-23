@@ -85,9 +85,11 @@ plugin API (`ctx.session`, `ctx.permission`, `ctx.agent`, `ctx.model`,
 | Method              | Params                                         | Result                             |
 | ------------------- | ---------------------------------------------- | ---------------------------------- |
 | `projects.list`     | `{}`                                           | `[{ id, name, directory }]`        |
+| `projects.add` | `{ directory }` | `{ id, name, directory }` |
+| `sessions.search` | `{ query?, directory?, cursor? }` | `{ sessions: SessionSummary[], next: string | null }` |
 | `sessions.list`     | `{}`                                           | `[SessionSummary]`                 |
 | `sessions.get`      | `{ sessionID }`                                | `SessionInfo`                      |
-| `sessions.create`   | `{ title? }`                                   | `SessionSummary`                   |
+| `sessions.create`   | `{ title?, directory? }`                                   | `SessionSummary`                   |
 | `sessions.delete`   | `{ sessionID }`                                | `{}`                               |
 | `sessions.messages` | `{ sessionID }`                                | `[Message]` (last 200)             |
 | `sessions.prompt`   | `{ sessionID, text, delivery? }`               | `{ id }`                           |
@@ -132,7 +134,7 @@ There is no shell, PTY, file access or raw HTTP proxy.
 
 The socket advertises `x-osb-plugin: 0.2.2`, `x-osb-sync: 1` when file sync is
 on, `x-osb-access: 1` with it (the plugin applies access rules) and
-`x-osb-sync-auth: 1` only with additional local consent. Without file
+`x-osb-sync-auth: 1` with origin-scoped local consent (default for global `--sync`). Without file
 sync the manager sends no settings. Each frame includes a SHA-256 manifest,
 not raw files. The client downloads and verifies current blobs, backs up
 changes, preserves local bridge entries and reports conflicts. Force entries

@@ -237,9 +237,11 @@ function bridge(entry: unknown) {
   const name =
     typeof entry === 'string'
       ? entry
-      : entry && typeof entry === 'object' && 'package' in entry
-        ? entry.package
-        : ''
+      : Array.isArray(entry)
+        ? entry[0]
+        : entry && typeof entry === 'object' && 'package' in entry
+          ? entry.package
+          : ''
   return typeof name === 'string' && /(?:^|[\\/:])osbplugin(?:[@#\\/]|$)/i.test(name)
 }
 function semanticObject(data: Buffer) {
@@ -250,13 +252,30 @@ function semanticObject(data: Buffer) {
   }
   return obj
 }
+function ordered(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(ordered)
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([key, item]) => [key, ordered(item)]),
+    )
+  return value
+}
 function semantic(path: string, data: Buffer) {
   if (config(path)) {
     try {
-      return digest(JSON.stringify(semanticObject(data)))
+      return digest(JSON.stringify(ordered(semanticObject(data))))
     } catch {}
   }
   return digest(data)
+}
+function previousSemantic(path: string, data: Buffer) {
+  try {
+    return config(path) ? digest(JSON.stringify(semanticObject(data))) : digest(data)
+  } catch {
+    return digest(data)
+  }
 }
 function emptyConfig(path: string, data: Buffer) {
   if (!config(path)) return false
@@ -447,29 +466,74 @@ export function applyManagedSettings(
         present = new Set(frame.files.map((f) => f.path))
       for (const f of frame.files) {
         try {
-          const path = join(root, f.path),
+          let localPath = f.path
+          if (f.path === 'opencode.json' && !present.has('opencode.jsonc')) {
+            const json = await safeRead(join(root, 'opencode.json'))
+            const jsonc = await safeRead(join(root, 'opencode.jsonc'))
+            if (jsonc && !json) localPath = 'opencode.jsonc'
+            else if (json && jsonc) {
+              // Both files participate in OpenCode's configuration. Never silently
+              // leave an overriding file behind; require review of both copies.
+              if (
+                force.get('opencode.json') !== digest(json) ||
+                force.get('opencode.jsonc') !== digest(jsonc)
+              ) {
+                result.conflicts.push(
+                  fileEntry('opencode.json', json),
+                  fileEntry('opencode.jsonc', jsonc),
+                )
+                continue
+              }
+              const incoming = await download(enrollment, f)
+              const bridges = [json, jsonc].flatMap((data) => {
+                const plugins = parseObject(data).plugins
+                return Array.isArray(plugins) ? plugins.filter(bridge) : []
+              })
+              const entries = [
+                ...new Map(bridges.map((entry) => [JSON.stringify(entry), entry])).values(),
+              ]
+              const next = target(
+                'opencode.jsonc',
+                incoming,
+                Buffer.from(JSON.stringify({ plugins: entries })),
+              )
+              await replace(join(root, 'opencode.jsonc'), jsonc, next)
+              await replace(join(root, 'opencode.json'), json, null)
+              delete state.files['opencode.json']
+              state.files['opencode.jsonc'] = {
+                manifest: f.sha256,
+                local: semantic('opencode.jsonc', next),
+              }
+              present.add('opencode.jsonc')
+              changed = true
+              continue
+            }
+            present.add(localPath)
+          }
+          const path = join(root, localPath),
             old = await safeRead(path),
-            rec = state.files[f.path],
-            local = old && semantic(f.path, old)
+            rec = state.files[localPath],
+            local = old && semantic(localPath, old)
           if (old && rec?.manifest === f.sha256 && rec.local === local) continue
           const incoming = await download(enrollment, f)
-          const next = target(f.path, incoming, old)
-          const nextHash = semantic(f.path, next)
+          const next = target(localPath, incoming, old)
+          const nextHash = semantic(localPath, next)
           if (
             old &&
             local !== nextHash &&
             rec?.local !== local &&
+            rec?.local !== previousSemantic(localPath, old) &&
             !emptyConfig(f.path, old) &&
-            force.get(f.path) !== digest(old)
+            force.get(localPath) !== digest(old)
           ) {
-            result.conflicts.push(fileEntry(f.path, old))
+            result.conflicts.push(fileEntry(localPath, old))
             continue
           }
           if (!old || local !== nextHash) {
             await replace(path, old, next)
             changed = true
           }
-          state.files[f.path] = { manifest: f.sha256, local: nextHash, skill: f.skill }
+          state.files[localPath] = { manifest: f.sha256, local: nextHash, skill: f.skill }
         } catch (e) {
           result.error =
             (e as Error).message === 'blob_fetch_failed' ? 'blob_fetch_failed' : 'apply_failed'

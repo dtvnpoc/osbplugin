@@ -1,6 +1,6 @@
 {
   "name": "osbplugin",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Connect OpenCode V2 to an OSB Manager over an outbound authenticated WebSocket.",
   "type": "module",
   "bin": {
@@ -9,16 +9,19 @@
   "exports": {
     ".": "./src/server.ts",
     "./tui": "./src/tui.ts",
-    "./rpc": "./src/rpc.ts"
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "bin",
     "src",
+    "gui",
     "!src/**/*.test.ts"
   ],
   "scripts": {
-    "check": "tsc --noEmit",
-    "test": "tsx --test src/*.test.ts"
+    "check": "tsc --noEmit && tsc -p gui/tsconfig.json --noEmit",
+    "test": "tsx --test src/*.test.ts",
+    "build:installer": "esbuild bin/osbplugin.js --bundle --platform=node --main-fields=module,main --format=esm --minify --outfile=bin/install.mjs"
   },
   "dependencies": {
     "@opencode/plugin": "2.6.7",
@@ -29,7 +32,8 @@
     "@types/node": "^24.0.0",
     "@types/ws": "^8.18.1",
     "tsx": "^4.20.0",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "esbuild": "^0.28.2"
   },
   "engines": {
     "node": ">=20"

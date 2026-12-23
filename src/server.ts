@@ -181,7 +181,7 @@ export default Plugin.define({
       const ws = new WebSocket(websocketUrl(enrollment.host), {
         headers: {
           Authorization: `Bearer ${enrollment.token}`,
-          'x-osb-plugin': '0.2.2',
+          'x-osb-plugin': '0.2.3',
           [COMPRESSION_HEADER]: codecs.join(', '),
           ...(syncEnabled ? { 'x-osb-sync': '1', 'x-osb-access': '1' } : {}),
           ...(syncAuth ? { 'x-osb-sync-auth': '1' } : {}),

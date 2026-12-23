@@ -17,10 +17,10 @@ function usage() {
 Options:
   --host      Public origin of OSB Manager. Cloudflare Tunnel HTTPS origins are supported.
   --sync      Allow the manager to sync managed OpenCode configuration files.
-  --sync-auth Allow the manager to sync provider logins (requires --sync, global install only).
-              A global install without this flag revokes consent for this manager.
+  --no-sync-auth  Do not share provider and MCP logins (enabled with global --sync).
+  --sync-auth     Explicitly enable login sync (same as global --sync).
               Restart OpenCode after changing consent; project installs never change consent.
-  --project   Write .opencode/opencode.jsonc in the current directory instead of global config.
+  --project   Write the project .opencode config instead of global config.
   --package   Plugin spec written to the config (default: ${DEFAULT_PACKAGE}).
 `)
 }
@@ -51,11 +51,13 @@ function globalConfigFile() {
   const root = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'opencode')
   const jsonc = join(root, 'opencode.jsonc')
   const json = join(root, 'opencode.json')
-  return existsSync(jsonc) || !existsSync(json) ? jsonc : json
+  return existsSync(jsonc) ? jsonc : json
 }
 
 function projectConfigFile() {
-  return join(process.cwd(), '.opencode', 'opencode.jsonc')
+  const root = join(process.cwd(), '.opencode')
+  const jsonc = join(root, 'opencode.jsonc')
+  return existsSync(jsonc) ? jsonc : join(root, 'opencode.json')
 }
 
 /** Matches `osbplugin`, `osbplugin@1`, `github:org/osbplugin#ref` and local paths. */
@@ -66,7 +68,10 @@ function isOsbPlugin(entry) {
 
 async function install(args) {
   const host = normalizeHost(option(args, '--host'))
-  if (args.includes('--sync-auth') && (!args.includes('--sync') || args.includes('--project'))) {
+  if (
+    args.includes('--sync-auth') &&
+    (!args.includes('--sync') || args.includes('--project') || args.includes('--no-sync-auth'))
+  ) {
     throw new Error('--sync-auth requires --sync and a global installation')
   }
   const pluginPackage = option(args, '--package') ?? DEFAULT_PACKAGE
@@ -74,9 +79,10 @@ async function install(args) {
   const original = existsSync(file)
     ? await readFile(file, 'utf8')
     : '{\n  "$schema": "https://opencode.ai/config.json"\n}\n'
-  const config = parse(original, [], { allowTrailingComma: true })
+  const errors = []
+  const config = parse(original, errors, { allowTrailingComma: true })
 
-  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+  if (errors.length || !config || typeof config !== 'object' || Array.isArray(config)) {
     throw new Error(`${file} is not a JSON object`)
   }
 
@@ -110,7 +116,7 @@ async function install(args) {
     const info = await lstat(dir)
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Unsafe enrollment directory')
     const marker = join(dir, `sync-auth-${createHash('sha256').update(host).digest('hex')}.json`)
-    if (args.includes('--sync-auth')) {
+    if (args.includes('--sync') && !args.includes('--no-sync-auth')) {
       const tmp = `${marker}.${randomUUID()}.tmp`
       await writeFile(tmp, JSON.stringify({ origin: host }), { mode: 0o600, flag: 'wx' })
       await rename(tmp, marker)

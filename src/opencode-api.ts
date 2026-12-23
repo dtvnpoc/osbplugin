@@ -1,4 +1,6 @@
 import type { Plugin } from '@opencode/plugin'
+import { isAbsolute } from 'node:path'
+import { ownServer } from './sync-auth.js'
 import { locateGuiManifest, readGuiBundle, type PluginSource } from './plugin-gui.js'
 
 // Maps the manager's RPC allowlist onto the OpenCode V2 plugin context.
@@ -161,7 +163,10 @@ function isBusy(session: SessionInfo): boolean {
   return busy !== undefined && (idle === undefined || busy > idle)
 }
 
-function summarizeSession(session: SessionInfo, directory: string): RemoteSessionSummary {
+function summarizeSession(
+  session: SessionInfo,
+  directory = session.location.directory,
+): RemoteSessionSummary {
   return {
     id: session.id,
     title: session.title ?? 'Untitled',
@@ -171,7 +176,10 @@ function summarizeSession(session: SessionInfo, directory: string): RemoteSessio
   }
 }
 
-function describeSession(session: SessionInfo, directory: string): RemoteSession {
+function describeSession(
+  session: SessionInfo,
+  directory = session.location.directory,
+): RemoteSession {
   return {
     ...summarizeSession(session, directory),
     agent: session.agent ?? null,
@@ -451,36 +459,120 @@ async function generateTitle(ctx: Context, id: string): Promise<string> {
   return title.slice(0, 120)
 }
 
+// Global inventory endpoints are not exposed by the location-bound plugin SDK.
+// Only call the authenticated server running this plugin, never a remote URL.
+async function localGet<T>(path: string, directory?: string): Promise<T> {
+  const { origin, password } = await ownServer()
+  const response = await fetch(origin + path, {
+    headers: {
+      Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
+      ...(directory ? { 'x-opencode-directory': directory } : {}),
+    },
+    redirect: 'error',
+    signal: AbortSignal.timeout(15000),
+  })
+  if (!response.ok) throw new Error(`Local OpenCode request failed (${response.status})`)
+  return response.json() as Promise<T>
+}
+
+async function sessionPage(ctx: Context, params: Params) {
+  const directory = optionalText(params, 'directory', 4096)
+  const search = optionalText(params, 'query', 512)
+  const cursor = optionalText(params, 'cursor', 4096)
+  const page = await ctx.session.list({
+    directory,
+    search,
+    cursor,
+    archived: false,
+    limit: 100,
+    order: 'desc',
+  })
+  const matches = (session: SessionInfo) => !session.parentID && session.time.archived === undefined
+  const sessions = page.data.filter(matches).map((session) => summarizeSession(session))
+  // Include active sessions outside the recent page. The live status endpoint
+  // is authoritative even if persisted busy/idle timestamps are stale.
+  if (!cursor) {
+    const active = await localGet<{ data: Record<string, unknown> }>('/api/session/active').catch(
+      () => null,
+    )
+    if (active) {
+      for (const session of sessions) session.busy = Object.hasOwn(active.data, session.id)
+      const listed = new Set(sessions.map((s) => s.id))
+      const extra = await Promise.allSettled(
+        Object.keys(active.data)
+          .filter((id) => !listed.has(id))
+          .slice(0, 200)
+          .map((sessionID) => ctx.session.get({ sessionID })),
+      )
+      for (const entry of extra) {
+        if (entry.status !== 'fulfilled' || !matches(entry.value)) continue
+        const session = summarizeSession(entry.value)
+        if (directory && session.directory !== directory) continue
+        if (search && !session.title.toLowerCase().includes(search.toLowerCase())) continue
+        sessions.push({ ...session, busy: true })
+      }
+    }
+  }
+  return { sessions, next: page.data.length === 100 ? (page.cursor.next ?? null) : null }
+}
+
 const handlers: Record<string, Handler> = {
   async 'projects.list'(ctx) {
-    const directory = ctx.location.directory
-    const project: RemoteProject = {
-      id: ctx.location.project.id,
-      name: projectName(directory),
-      directory,
+    const projects = await localGet<Array<{ id: string; canonical: string; name?: string }>>(
+      '/api/project',
+    ).catch(() => [])
+    const result: RemoteProject[] = projects.map((p) => ({
+      id: p.id,
+      directory: p.canonical,
+      name: p.name || projectName(p.canonical),
+    }))
+    if (!result.some((p) => p.id === ctx.location.project.id)) {
+      result.push({
+        id: ctx.location.project.id,
+        directory: ctx.location.directory,
+        name: projectName(ctx.location.directory),
+      })
     }
-    return [project]
+    return result
+  },
+
+  async 'projects.add'(_ctx, params) {
+    const directory = requiredText(params, 'directory', 4096)
+    if (!isAbsolute(directory)) throw new Error('Expected an absolute directory on this computer')
+    const info = await localGet<{ directory: string; project: { id: string; canonical: string } }>(
+      '/api/location',
+      directory,
+    )
+    return {
+      id: info.project.id,
+      directory: info.project.canonical,
+      name: projectName(info.project.canonical),
+    }
   },
 
   async 'sessions.list'(ctx) {
-    const directory = ctx.location.directory
-    const page = await ctx.session.list({ directory, limit: 100, order: 'desc' })
-    return page.data
-      .filter((session) => !session.parentID && session.time.archived === undefined)
-      .map((session) => summarizeSession(session, directory))
+    return (await sessionPage(ctx, {})).sessions
+  },
+
+  async 'sessions.search'(ctx, params) {
+    return sessionPage(ctx, params)
   },
 
   async 'sessions.get'(ctx, params) {
     const session = await ctx.session.get({ sessionID: sessionID(params) })
-    return describeSession(session, ctx.location.directory)
+    return describeSession(session)
   },
 
   async 'sessions.create'(ctx, params) {
     const title = optionalText(params, 'title', 256)
-    const session = await ctx.session.create({ title })
-    return summarizeSession(session, ctx.location.directory)
+    const directory = optionalText(params, 'directory', 4096)
+    if (directory && !isAbsolute(directory)) throw new Error('Expected an absolute directory')
+    const session = await ctx.session.create({
+      title,
+      ...(directory ? { location: { directory } } : {}),
+    })
+    return summarizeSession(session)
   },
-
   async 'sessions.delete'(ctx, params) {
     await ctx.session.remove({ sessionID: sessionID(params) })
     return {}

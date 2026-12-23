@@ -92,7 +92,7 @@ function argvOption(name: string) {
     ? args[index + 1]
     : args.find((a) => a.startsWith(name + '='))?.slice(name.length + 1)
 }
-async function ownServer(): Promise<{ origin: string; password: string }> {
+export async function ownServer(): Promise<{ origin: string; password: string }> {
   try {
     const service = JSON.parse(
       await safeLocalFile(

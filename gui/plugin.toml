@@ -1,0 +1,7 @@
+id = "osbplugin"
+name = "OSB Manager"
+version = "0.2.3"
+contract = "1.22"
+entry = "init.tsx"
+description = "Connect OpenCode V2 to an OSB Manager over an outbound authenticated WebSocket."
+capabilities = ["server-rpc"]
