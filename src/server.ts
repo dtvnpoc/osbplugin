@@ -12,6 +12,7 @@ import {
   saveEnrollment,
   type Enrollment,
 } from './enrollment.js'
+import { attachBrowserPreview } from './browser-attachment.js'
 import { attachBrowserTunnel } from './browser-tunnel.js'
 import { attachEventStream } from './event-stream.js'
 import { attachPty } from './pty.js'
@@ -28,7 +29,7 @@ import {
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-export const PLUGIN_VERSION = '0.2.105'
+export const PLUGIN_VERSION = '0.2.106'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 const MAX_RECONNECT_MS = 60_000
@@ -277,6 +278,23 @@ export default Plugin.define({
             frame,
             live.abort.signal,
           )
+        } else if (frame.type === 'browser-attachment.open' && live) {
+          const currentLive = live
+          if (typeof frame.sessionID === 'string' && /^ses[\w-]{1,200}$/.test(frame.sessionID)) {
+            void sessionLocation(ctx, frame.sessionID)
+              .then((directory) => {
+                attachBrowserPreview(
+                  websocketUrl(enrollment.host, '/ws/client/browser-attachment'),
+                  enrollment.token,
+                  {
+                    ...frame,
+                    directory,
+                  },
+                  currentLive.abort.signal,
+                )
+              })
+              .catch(() => undefined)
+          }
         } else if (frame.type === 'browser-tunnel.open' && live) {
           attachBrowserTunnel(
             websocketUrl(enrollment.host, '/ws/client/browser-tunnel'),
