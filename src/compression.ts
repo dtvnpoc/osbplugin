@@ -125,6 +125,11 @@ export class Channel {
   private stream: CompressionStream | null = null
   private outgoing: Promise<void> = Promise.resolve()
   private incoming: Promise<void> = Promise.resolve()
+  private queuedBytes = 0
+
+  get pendingBytes(): number {
+    return this.queuedBytes + this.socket.bufferedAmount
+  }
 
   constructor(
     readonly socket: WebSocket,
@@ -147,15 +152,18 @@ export class Channel {
 
   sendText(text: string): void {
     const stream = this.stream
+    const size = Buffer.byteLength(text)
+    this.queuedBytes += size
     this.outgoing = this.outgoing
       .then(async () => {
-        const data =
-          stream && Buffer.byteLength(text) >= MIN_COMPRESSED_BYTES
-            ? await stream.compress(text)
-            : text
+        if (this.socket.readyState !== WebSocket.OPEN) return
+        const data = stream && size >= MIN_COMPRESSED_BYTES ? await stream.compress(text) : text
         if (this.socket.readyState === WebSocket.OPEN) this.socket.send(data)
       })
       .catch(() => this.socket.close(1011, 'Compression failed'))
+      .finally(() => {
+        this.queuedBytes -= size
+      })
   }
 
   /** Calls `handle` with each parsed message, in arrival order. */

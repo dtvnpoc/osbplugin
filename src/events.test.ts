@@ -1,0 +1,247 @@
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import type { Plugin } from '@opencode/plugin'
+import { EventBatcher, SseParser, StatusFeed, followLocal, type LocalEvent } from './events.js'
+import { callOpenCode } from './opencode-api.js'
+
+test('SSE parser survives any chunk boundary and skips comments', () => {
+  const text =
+    ': heartbeat\n\ndata: {"type":"a","data":{"x":1}}\n\ndata: {"type":"b",\ndata: "data":{}}\r\n\r\ndata: nope\n\n'
+  for (let size = 1; size <= text.length; size += 7) {
+    const parser = new SseParser()
+    const seen: string[] = []
+    for (let i = 0; i < text.length; i += size)
+      parser.push(text.slice(i, i + size), (e) => seen.push(e.type))
+    assert.deepEqual(seen, ['a', 'b'], `chunk ${size}`)
+  }
+})
+
+test('status feed coalesces per session and snapshots in full', async () => {
+  const frames: any[] = []
+  const feed = new StatusFeed((frame) => frames.push(frame), 20)
+  feed.reset({
+    active: { s1: { type: 'running' } },
+    permissions: [{ id: 'p1', sessionID: 's1' }],
+    forms: [],
+  })
+  assert.equal(frames[0].full, true)
+  assert.deepEqual(frames[0].sessions[0].pending, { permissions: 1, forms: 0, inbox: 0 })
+  assert.equal(frames[0].sessions[0].state, 'busy')
+
+  const ev = (type: string, data: Record<string, unknown>): LocalEvent => ({ type, data })
+  feed.apply(ev('permission.replied', { sessionID: 's1', requestID: 'p1' }))
+  feed.apply(ev('session.renamed', { sessionID: 's1', title: 'Hi' }))
+  feed.apply(ev('session.idle', { sessionID: 's1' }))
+  feed.apply(ev('session.execution.started', { sessionID: 's2' }))
+  feed.apply(ev('form.created', { form: { id: 'f1', sessionID: 's2' } }))
+  feed.apply(ev('session.inbox.enqueued', { sessionID: 's2' }))
+  feed.apply(ev('session.text.delta', { sessionID: 's2', delta: 'ignored' }))
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(frames.length, 2, 'one coalesced flush')
+  const byId = Object.fromEntries(frames[1].sessions.map((s: any) => [s.id, s]))
+  assert.equal(byId.s1.state, 'idle')
+  assert.equal(byId.s1.title, 'Hi')
+  assert.equal(byId.s1.pending.permissions, 0)
+  assert.deepEqual(byId.s2.pending, { permissions: 0, forms: 1, inbox: 1 })
+  feed.apply(ev('session.deleted', { sessionID: 's2' }))
+  feed.flush()
+  assert.deepEqual(frames[2].removed, ['s2'])
+  feed.stop()
+})
+
+test('event batcher filters, numbers, batches and reports gaps', async () => {
+  const frames: any[] = []
+  let pending = 0
+  const batcher = new EventBatcher(
+    (f) => frames.push(f),
+    () => pending,
+  )
+  batcher.watched = new Set(['s1'])
+  batcher.directories = new Set(['/p'])
+  batcher.add({ type: 'session.text.delta', data: { sessionID: 's1', delta: 'a' } })
+  batcher.add({ type: 'session.text.delta', data: { sessionID: 'other', delta: 'b' } })
+  batcher.add({ type: 'filesystem.changed', location: { directory: '/p' }, data: {} })
+  batcher.add({ type: 'filesystem.changed', location: { directory: '/q' }, data: {} })
+  await new Promise((r) => setTimeout(r, 120))
+  assert.equal(frames.length, 1)
+  assert.deepEqual(
+    frames[0].events.map((e: any) => [e.type, e.seq]),
+    [
+      ['session.text.delta', 1],
+      ['filesystem.changed', 2],
+    ],
+  )
+  pending = 5 * 1024 * 1024
+  batcher.add({ type: 'session.text.delta', data: { sessionID: 's1', delta: 'c' } })
+  batcher.flush()
+  assert.equal(frames.length, 1, 'no gap added while the queue is saturated')
+  pending = 0
+  batcher.flush()
+  assert.deepEqual(frames.at(-1), { type: 'gap' }, 'one gap is sent on recovery')
+  batcher.stop()
+})
+
+test('followLocal reconnects, reports reopen and sends repeated types', async () => {
+  const urls: string[] = []
+  let count = 0
+  const server = createServer((req, res) => {
+    urls.push(req.url ?? '')
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(`data: {"type":"session.idle","data":{"sessionID":"s${++count}"}}\n\n`)
+    res.end()
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  const address = server.address()
+  assert(address && typeof address !== 'string')
+  const abort = new AbortController()
+  const opens: boolean[] = []
+  const events: string[] = []
+  const done = followLocal(
+    ['session.idle', 'session.status'],
+    (e) => {
+      events.push(String(e.data?.sessionID))
+      if (events.length === 2) abort.abort()
+    },
+    abort.signal,
+    (re) => opens.push(re),
+    async () => ({ origin: `http://127.0.0.1:${address.port}`, password: 'p' }),
+  )
+  await done
+  server.closeAllConnections()
+  await new Promise<void>((r) => server.close(() => r()))
+  assert.deepEqual(events, ['s1', 's2'])
+  assert.deepEqual(opens, [false, true])
+  assert.equal(urls[0], '/api/event?types=session.idle&types=session.status')
+})
+
+test('fs RPCs stay inside the session folder; attachments are bounded', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'osb-fs-'))
+  const previous = process.env.XDG_STATE_HOME
+  const project = join(root, 'project')
+  const outside = join(root, 'outside')
+  await mkdir(join(project, 'src'), { recursive: true })
+  await mkdir(outside)
+  await writeFile(join(project, 'src', 'a.txt'), 'hello')
+  await writeFile(join(outside, 'secret.txt'), 'nope')
+  let linked = true
+  try {
+    await symlink(outside, join(project, 'escape'), 'junction')
+  } catch {
+    linked = false
+  }
+  const seen: string[] = []
+  const server = createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`)
+    if (req.url?.startsWith('/api/fs/list'))
+      return res.end(JSON.stringify({ data: [{ path: 'src/a.txt', type: 'file' }] }))
+    if (req.url?.includes('from=large')) {
+      const patch = '\n?'.repeat(100_000)
+      return res.end(
+        JSON.stringify({
+          data: Array.from({ length: 12 }, (_, index) => ({
+            file: `file${index}`,
+            status: 'modified',
+            additions: 1,
+            deletions: 0,
+            patch,
+          })),
+        }),
+      )
+    }
+    if (req.url?.includes('/diff'))
+      return res.end(
+        JSON.stringify({
+          data: [
+            {
+              file: 'a',
+              status: 'modified',
+              additions: 1,
+              deletions: 0,
+              patch: 'x'.repeat(300_000),
+            },
+          ],
+        }),
+      )
+    res.statusCode = 404
+    res.end('{}')
+  })
+  try {
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const address = server.address()
+    assert(address && typeof address !== 'string')
+    process.env.XDG_STATE_HOME = root
+    await mkdir(join(root, 'opencode'))
+    await writeFile(
+      join(root, 'opencode', 'service.json'),
+      JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${address.port}`, password: 'p' }),
+    )
+    const prompts: any[] = []
+    const ctx = {
+      location: { directory: root },
+      session: {
+        get: async () => ({ id: 's1', location: { directory: project } }),
+        prompt: async (input: unknown) => (prompts.push(input), { id: 'm' }),
+      },
+    } as unknown as Plugin.Context
+    const call = (m: string, p: Record<string, unknown>) => callOpenCode(ctx, m, p)
+
+    assert.deepEqual(await call('fs.read', { sessionID: 's1', path: 'src/a.txt' }), {
+      path: 'src/a.txt',
+      size: 5,
+      binary: false,
+      text: 'hello',
+    })
+    assert.equal(((await call('fs.list', { sessionID: 's1' })) as any[])[0].name, 'a.txt')
+    for (const path of ['../outside/secret.txt', '/etc/passwd', 'C:/x', 'src/../../x'])
+      await assert.rejects(call('fs.read', { sessionID: 's1', path }), /inside the session/)
+    if (linked)
+      await assert.rejects(
+        call('fs.read', { sessionID: 's1', path: 'escape/secret.txt' }),
+        /leaves the session/,
+      )
+    else t.diagnostic('symlinks unavailable; escape check skipped')
+
+    const diff = (await call('sessions.diff', { sessionID: 's1' })) as any[]
+    assert.equal(diff[0].patch.length, 256 * 1024)
+    assert.equal(diff[0].more, true)
+    const aggregate = (await call('sessions.diff', { sessionID: 's1', from: 'large' })) as object[]
+    assert(Buffer.byteLength(JSON.stringify(aggregate)) < 1600 * 1024)
+    assert(aggregate.length > 1)
+
+    const data = Buffer.from('img').toString('base64')
+    await call('sessions.prompt', {
+      sessionID: 's1',
+      text: 'look',
+      attachments: [{ name: 'a.png', mime: 'image/png', data }],
+    })
+    assert.deepEqual(prompts[0].files, [{ uri: `data:image/png;base64,${data}`, name: 'a.png' }])
+    await assert.rejects(
+      call('sessions.prompt', {
+        sessionID: 's1',
+        text: 'x',
+        attachments: [{ name: 'a', mime: 'application/x-sh', data }],
+      }),
+      /Invalid attachment/,
+    )
+    const big = 'A'.repeat(2 * 1024 * 1024)
+    await assert.rejects(
+      call('sessions.prompt', {
+        sessionID: 's1',
+        text: 'x',
+        attachments: [{ name: 'a', mime: 'image/png', data: big }],
+      }),
+      /1.4 MiB/,
+    )
+    assert(!seen.some((s) => s.includes('secret')))
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previous
+    server.closeAllConnections()
+    await new Promise<void>((r) => server.close(() => r()))
+    await rm(root, { recursive: true, force: true })
+  }
+})

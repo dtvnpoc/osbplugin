@@ -1,6 +1,7 @@
 import type { Plugin } from '@opencode/plugin'
-import { mkdir, stat } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { mkdir, open, realpath, stat } from 'node:fs/promises'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { ownServer } from './sync-auth.js'
 import { locateGuiManifest, readGuiBundle, type PluginSource } from './plugin-gui.js'
 
@@ -462,7 +463,7 @@ async function generateTitle(ctx: Context, id: string): Promise<string> {
 
 // Global inventory endpoints are not exposed by the location-bound plugin SDK.
 // Only call the authenticated server running this plugin, never a remote URL.
-async function localGet<T>(path: string, directory?: string): Promise<T> {
+export async function localGet<T>(path: string, directory?: string): Promise<T> {
   const { origin, password } = await ownServer()
   const response = await fetch(origin + path, {
     headers: {
@@ -475,6 +476,171 @@ async function localGet<T>(path: string, directory?: string): Promise<T> {
   if (!response.ok) throw new Error(`Local OpenCode request failed (${response.status})`)
   return response.json() as Promise<T>
 }
+
+async function localRequest<T>(
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+  path: string,
+  options: { directory?: string; body?: unknown } = {},
+): Promise<T | undefined> {
+  const { origin, password } = await ownServer()
+  const response = await fetch(origin + path, {
+    method,
+    headers: {
+      Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
+      ...(options.directory ? { 'x-opencode-directory': options.directory } : {}),
+      ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    },
+    ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(15000),
+  })
+  if (!response.ok) throw new Error(`Local OpenCode request failed (${response.status})`)
+  return response.status === 204 ? undefined : ((await response.json()) as T)
+}
+
+/** The folder a session runs in, by id (used by the events socket). */
+export async function sessionLocation(ctx: Context, id: string): Promise<string | undefined> {
+  return sessionDirectory(ctx, { sessionID: id })
+}
+
+/** The directory a session runs in, so location-scoped calls hit its project. */
+async function sessionDirectory(ctx: Context, params: Params): Promise<string> {
+  const info = await ctx.session.get({ sessionID: sessionID(params) })
+  return (
+    (info as unknown as { location?: { directory?: string }; directory?: string }).location
+      ?.directory ??
+    (info as unknown as { directory?: string }).directory ??
+    ctx.location.directory
+  )
+}
+
+type Mention = { start: number; end: number; text: string }
+/** Validates `[{..., start, end}]` mentions that must point at `@token` in text. */
+function mentions<T>(
+  params: Params,
+  key: string,
+  text: string,
+  build: (item: Record<string, unknown>, mention: Mention) => T,
+): T[] | undefined {
+  const value = params[key]
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > 20) throw new Error(`Invalid ${key}`)
+  return value.map((item) => {
+    if (!item || typeof item !== 'object') throw new Error(`Invalid ${key}`)
+    const { start, end } = item as Record<string, unknown>
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      (start as number) < 0 ||
+      (end as number) <= (start as number) ||
+      (end as number) > text.length ||
+      text[start as number] !== '@'
+    )
+      throw new Error(`Invalid ${key} mention`)
+    const mention = {
+      start: start as number,
+      end: end as number,
+      text: text.slice(start as number, end as number),
+    }
+    return build(item as Record<string, unknown>, mention)
+  })
+}
+
+/** A path relative to the session folder; refuses absolute paths and `..`. */
+function relativePath(params: Params, key: string, required: boolean): string {
+  const value = required ? requiredText(params, key, 4096) : (optionalText(params, key, 4096) ?? '')
+  const parts = value.split(/[\\/]+/).filter((part) => part && part !== '.')
+  if (
+    isAbsolute(value) ||
+    /^[a-zA-Z]:/.test(value) ||
+    /^[\\/]/.test(value) ||
+    (process.platform === 'win32' && parts.some((part) => part.includes(':'))) ||
+    parts.includes('..') ||
+    /[\x00-\x1f]/.test(value)
+  )
+    throw new Error('Expected a path inside the session folder')
+  return parts.join('/')
+}
+
+/** Resolves a relative path and refuses symlinks that leave the session folder. */
+async function insideSession(directory: string, path: string): Promise<string> {
+  const root = await realpath(directory)
+  const full = resolve(root, path)
+  const real = await realpath(full)
+  const rel = relative(root, real)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))
+    throw new Error('Path leaves the session folder')
+  return real
+}
+
+type FileDiff = {
+  file: string
+  status: string
+  additions: number
+  deletions: number
+  patch: string
+  more?: boolean
+}
+const MAX_PATCH = 256 * 1024
+const MAX_DIFF_BYTES = 1536 * 1024
+
+function trimDiffs(diffs: FileDiff[] | undefined) {
+  const result: FileDiff[] = []
+  let remaining = MAX_DIFF_BYTES
+  for (const { file, status, additions, deletions, patch, more } of (diffs ?? []).slice(0, 200)) {
+    const entry = { file, status, additions, deletions, patch: '', more: true }
+    const metadata = Buffer.byteLength(JSON.stringify(entry)) + 1
+    if (metadata > remaining) break
+    const budget = Math.min(MAX_PATCH, remaining - metadata)
+    // JSON escapes may expand the payload well beyond its string length.
+    let low = 0
+    let high = Math.min(patch.length, budget)
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2)
+      if (Buffer.byteLength(JSON.stringify(patch.slice(0, mid))) - 2 <= budget) low = mid
+      else high = mid - 1
+    }
+    // Avoid truncating between the UTF-16 halves of a code point.
+    const last = patch.charCodeAt(low - 1)
+    if (low < patch.length && last >= 0xd800 && last <= 0xdbff) low--
+    entry.patch = patch.slice(0, low)
+    entry.more = Boolean(more || low < patch.length)
+    remaining -= Buffer.byteLength(JSON.stringify(entry)) + 1
+    result.push(entry)
+  }
+  return result
+}
+
+const ATTACHMENT_MIME = /^(image\/[a-z0-9.+-]+|text\/[a-z0-9.+-]+|application\/(pdf|json))$/
+// Must fit with the prompt in one 2 MiB socket message (as base64).
+const MAX_ATTACHMENTS_BYTES = 1400 * 1024
+function attachments(params: Params) {
+  const value = params.attachments
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.length > 10) throw new Error('Invalid attachments')
+  let total = 0
+  return value.map((item) => {
+    const { name, mime, data } = (item ?? {}) as Record<string, unknown>
+    if (
+      typeof name !== 'string' ||
+      !name ||
+      name.length > 256 ||
+      typeof mime !== 'string' ||
+      !ATTACHMENT_MIME.test(mime) ||
+      typeof data !== 'string' ||
+      !data ||
+      data.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(data)
+    )
+      throw new Error('Invalid attachment')
+    total += (data.length * 3) / 4 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0)
+    if (total > MAX_ATTACHMENTS_BYTES) throw new Error('Attachments exceed 1.4 MiB')
+    return { uri: `data:${mime};base64,${data}`, name }
+  })
+}
+
+const sessionPath = (params: Params, suffix = '') =>
+  `/api/session/${encodeURIComponent(sessionID(params))}${suffix}`
 
 async function sessionPage(ctx: Context, params: Params) {
   const directory = optionalText(params, 'directory', 4096)
@@ -598,12 +764,239 @@ const handlers: Record<string, Handler> = {
     if (delivery !== undefined && delivery !== 'steer' && delivery !== 'queue') {
       throw new Error('Invalid delivery')
     }
+    const text = requiredText(params, 'text', 64 * 1024)
+    const attached = attachments(params)
+    const hasMentions =
+      attached.length > 0 || ['files', 'agents', 'skills'].some((key) => params[key] !== undefined)
+    if (!hasMentions) {
+      const admission = await ctx.session.prompt({
+        sessionID: sessionID(params),
+        text,
+        ...(delivery ? { delivery } : {}),
+      })
+      return { id: admission.id }
+    }
+    const directory = await sessionDirectory(ctx, params)
+    const files = mentions(params, 'files', text, (item, mention) => {
+      const path = typeof item.path === 'string' ? item.path : ''
+      if (!path || path.length > 4096 || isAbsolute(path) || path.split(/[\\/]/).includes('..'))
+        throw new Error('Invalid file mention')
+      return { uri: pathToFileURL(resolve(directory, path)).href, name: path, mention }
+    })
+    const agents = mentions(params, 'agents', text, (item, mention) => {
+      if (typeof item.name !== 'string' || !item.name || item.name.length > 128)
+        throw new Error('Invalid agent mention')
+      return { name: item.name, mention }
+    })
+    const skills = mentions(params, 'skills', text, (item, mention) => {
+      if (typeof item.id !== 'string' || !item.id || item.id.length > 256)
+        throw new Error('Invalid skill mention')
+      return { id: item.id, mention }
+    })
     const admission = await ctx.session.prompt({
       sessionID: sessionID(params),
-      text: requiredText(params, 'text', 64 * 1024),
+      text,
+      ...(files?.length || attached.length ? { files: [...(files ?? []), ...attached] } : {}),
+      ...(agents?.length ? { agents } : {}),
+      ...(skills?.length ? { skills } : {}),
       ...(delivery ? { delivery } : {}),
-    })
+    } as Parameters<Context['session']['prompt']>[0])
     return { id: admission.id }
+  },
+
+  async 'sessions.diff'(_ctx, params) {
+    const query = new URLSearchParams()
+    const from = optionalText(params, 'from', ID_LENGTH)
+    const to = optionalText(params, 'to', ID_LENGTH)
+    if (from) query.set('from', from)
+    if (to) query.set('to', to)
+    const page = await localRequest<{ data: FileDiff[] }>(
+      'GET',
+      sessionPath(params, `/diff${query.size ? `?${query}` : ''}`),
+    )
+    return trimDiffs(page?.data)
+  },
+
+  async 'vcs.status'(ctx, params) {
+    const directory = await sessionDirectory(ctx, params)
+    const page = await localRequest<{ data: Omit<FileDiff, 'patch'>[] }>('GET', '/api/vcs/status', {
+      directory,
+    })
+    return (page?.data ?? []).slice(0, 1000)
+  },
+
+  async 'vcs.diff'(ctx, params) {
+    const mode = params.mode ?? 'working'
+    if (mode !== 'working' && mode !== 'branch') throw new Error('Invalid mode')
+    const directory = await sessionDirectory(ctx, params)
+    const page = await localRequest<{ data: FileDiff[] }>(
+      'GET',
+      `/api/vcs/diff?${new URLSearchParams({ mode })}`,
+      { directory },
+    )
+    return trimDiffs(page?.data)
+  },
+
+  async 'fs.list'(ctx, params) {
+    const directory = await sessionDirectory(ctx, params)
+    const path = relativePath(params, 'path', false)
+    await insideSession(directory, path)
+    const page = await localRequest<{ data: { path: string; type: 'file' | 'directory' }[] }>(
+      'GET',
+      `/api/fs/list${path ? `?${new URLSearchParams({ path })}` : ''}`,
+      { directory },
+    )
+    return (page?.data ?? []).slice(0, 500).map((entry) => ({
+      name: entry.path.split('/').pop() || entry.path,
+      path: entry.path,
+      type: entry.type,
+    }))
+  },
+
+  async 'fs.read'(ctx, params) {
+    const directory = await sessionDirectory(ctx, params)
+    const path = relativePath(params, 'path', true)
+    // insideSession() resolved symlinks and checked the result stays inside.
+    const file = await insideSession(directory, path)
+    const info = await stat(file)
+    if (!info.isFile()) throw new Error('Expected a file')
+    const limit = 512 * 1024
+    const handle = await open(file, 'r')
+    try {
+      const buffer = Buffer.alloc(Math.min(info.size, limit))
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+      const bytes = buffer.subarray(0, bytesRead)
+      const binary = bytes.subarray(0, 8192).includes(0)
+      return {
+        path,
+        size: info.size,
+        binary,
+        ...(binary ? {} : { text: bytes.toString('utf8') }),
+        ...(info.size > limit ? { truncated: true } : {}),
+      }
+    } finally {
+      await handle.close()
+    }
+  },
+
+  async 'sessions.revert.stage'(_ctx, params) {
+    await localRequest('POST', sessionPath(params, '/revert/stage'), {
+      body: { messageID: requiredText(params, 'messageID', ID_LENGTH) },
+    })
+    return {}
+  },
+
+  async 'sessions.revert.commit'(_ctx, params) {
+    await localRequest('POST', sessionPath(params, '/revert/commit'), { body: {} })
+    return {}
+  },
+
+  async 'sessions.revert.clear'(_ctx, params) {
+    await localRequest('DELETE', sessionPath(params, '/revert'))
+    return {}
+  },
+
+  async 'sessions.fork'(_ctx, params) {
+    const before = optionalText(params, 'messageID', ID_LENGTH)
+    const forked = await localRequest<{ data: Parameters<typeof summarizeSession>[0] }>(
+      'POST',
+      sessionPath(params, '/fork'),
+      { body: before ? { before } : {} },
+    )
+    if (!forked?.data) throw new Error('Fork failed')
+    return summarizeSession(forked.data)
+  },
+
+  async 'sessions.shell'(_ctx, params) {
+    await localRequest('POST', sessionPath(params, '/shell'), {
+      body: { command: requiredText(params, 'command', 8 * 1024) },
+    })
+    return {}
+  },
+
+  async 'sessions.inbox'(_ctx, params) {
+    type Item = {
+      id: string
+      type: string
+      delivery: 'steer' | 'queue'
+      time: { created: number }
+      payload?: { text?: string }
+    }
+    const page = await localRequest<{ data: Item[] }>(
+      'GET',
+      `/api/session/${encodeURIComponent(sessionID(params))}/inbox`,
+    )
+    return (page?.data ?? []).slice(0, 100).map((item) => ({
+      id: item.id,
+      type: item.type,
+      delivery: item.delivery,
+      created: item.time.created,
+      ...(typeof item.payload?.text === 'string'
+        ? { text: truncate(item.payload.text, 2000) }
+        : {}),
+    }))
+  },
+
+  async 'sessions.inbox.update'(_ctx, params) {
+    const delivery = params.delivery
+    if (delivery !== 'steer' && delivery !== 'queue') throw new Error('Invalid delivery')
+    await localRequest(
+      'PATCH',
+      `/api/session/${encodeURIComponent(sessionID(params))}/inbox/${encodeURIComponent(requiredText(params, 'inboxID', ID_LENGTH))}`,
+      { body: { delivery } },
+    )
+    return {}
+  },
+
+  async 'sessions.inbox.cancel'(_ctx, params) {
+    await localRequest(
+      'DELETE',
+      `/api/session/${encodeURIComponent(sessionID(params))}/inbox/${encodeURIComponent(requiredText(params, 'inboxID', ID_LENGTH))}`,
+    )
+    return {}
+  },
+
+  async 'files.find'(ctx, params) {
+    const directory = await sessionDirectory(ctx, params)
+    const query = typeof params.query === 'string' ? params.query.slice(0, 256) : ''
+    const page = await localRequest<{ data: { path: string; type: 'file' | 'directory' }[] }>(
+      'GET',
+      `/api/fs/find?${new URLSearchParams({ query, limit: '30' })}`,
+      { directory },
+    )
+    return (page?.data ?? []).slice(0, 30).map((entry) => ({ path: entry.path, type: entry.type }))
+  },
+
+  async 'mcp.list'(ctx, params) {
+    const directory = await sessionDirectory(ctx, params)
+    type Server = { name: string; title?: string; status: { status: string; error?: string } }
+    const page = await localRequest<{ data: Server[] }>('GET', '/api/mcp', { directory })
+    return (page?.data ?? []).map((server) => ({
+      name: server.name,
+      ...(server.title ? { title: server.title } : {}),
+      status: server.status.status,
+      ...(server.status.error ? { error: truncate(server.status.error, 500) } : {}),
+    }))
+  },
+
+  async 'mcp.connect'(ctx, params) {
+    const directory = await sessionDirectory(ctx, params)
+    await localRequest(
+      'POST',
+      `/api/experimental/mcp/${encodeURIComponent(requiredText(params, 'name', 128))}/connect`,
+      { directory },
+    )
+    return {}
+  },
+
+  async 'mcp.disconnect'(ctx, params) {
+    const directory = await sessionDirectory(ctx, params)
+    await localRequest(
+      'POST',
+      `/api/experimental/mcp/${encodeURIComponent(requiredText(params, 'name', 128))}/disconnect`,
+      { directory },
+    )
+    return {}
   },
 
   async 'sessions.command'(ctx, params) {
@@ -754,6 +1147,12 @@ const handlers: Record<string, Handler> = {
         name: command.name,
         ...(command.description ? { description: command.description } : {}),
       })),
+      subagents: agents.data
+        .filter((agent) => agent.mode !== 'primary' && !agent.hidden)
+        .map((agent) => ({
+          name: agent.name,
+          ...(agent.description ? { description: agent.description } : {}),
+        })),
       skills: skills.data.map((skill) => ({
         id: skill.id,
         name: skill.name,
@@ -804,6 +1203,22 @@ const handlers: Record<string, Handler> = {
   async 'plugins.rpc'(ctx, params) {
     const rpcID = pluginID(params, 'rpcID')
     const method = requiredText(params, 'method', 128)
+    const directory = optionalText(params, 'directory', 4096)
+    if (directory) {
+      // The plugin's own context is bound to this location; call the RPC in
+      // the folder the viewer is looking at instead, like OpenCode Desktop.
+      if (!isAbsolute(directory)) return { ok: false, error: 'Expected an absolute directory' }
+      try {
+        const reply = await localRequest<{ output?: unknown }>(
+          'POST',
+          `/api/rpc/${encodeURIComponent(rpcID)}/${encodeURIComponent(method)}`,
+          { directory, body: { input: params.input ?? {} } },
+        )
+        return { ok: true, output: reply?.output ?? null }
+      } catch (error) {
+        return { ok: false, error: describeError(error) }
+      }
+    }
     const definition = {
       id: rpcID,
       methods: { [method]: { input: {}, output: {} } },

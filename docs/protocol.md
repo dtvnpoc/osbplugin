@@ -168,3 +168,18 @@ methods are not part of the public RPC allowlist. See the manager's
 for the full contract and limits.
 
 `projects.add` opens an absolute path on the connected computer through OpenCode `/api/location`. Set `create: true` (osbplugin 0.2.4+) to create the directory and missing parents first. Existing directories are reused without overwriting files. No Git repository is initialized.
+
+### osbplugin 0.2.8
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `sessions.prompt` | adds optional `files: [{path,start,end}]`, `agents: [{name,start,end}]`, `skills: [{id,start,end}]` (max 20 each) | `{ id }` |
+| `sessions.inbox` | `{ sessionID }` | `[{ id, type, delivery, created, text? }]` pending items, oldest first |
+| `sessions.inbox.update` | `{ sessionID, inboxID, delivery: "steer" or "queue" }` | `{}` |
+| `sessions.inbox.cancel` | `{ sessionID, inboxID }` | `{}` |
+| `files.find` | `{ sessionID, query? }` | `[{ path, type }]` relative to the session folder (max 30) |
+| `mcp.list` | `{ sessionID }` | `[{ name, title?, status, error? }]` for the session's folder |
+| `mcp.connect` / `mcp.disconnect` | `{ sessionID, name }` | `{}`; lasts until OpenCode restarts |
+| `plugins.rpc` | adds optional `directory` | runs the RPC in that folder, so GUI plugins follow the viewed session |
+
+`@` mentions: `start`/`end` are UTF-16 offsets of the `@token` in `text`; the token must start with `@`. File paths are relative to the session folder and may not contain `..`. `catalog.get` also returns `subagents: [{ name, description? }]` for `@agent` suggestions.

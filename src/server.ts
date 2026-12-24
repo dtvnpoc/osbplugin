@@ -12,7 +12,8 @@ import {
   saveEnrollment,
   type Enrollment,
 } from './enrollment.js'
-import { callOpenCode } from './opencode-api.js'
+import { callOpenCode, localGet, sessionLocation } from './opencode-api.js'
+import { EventsSocket, StatusFeed, STATUS_TYPES, followLocal, loadSnapshot } from './events.js'
 import { ManagerConnection, type AuthorizationPrompt, type ConnectionStatus } from './rpc.js'
 import {
   applyManagedSettings,
@@ -23,6 +24,8 @@ import {
   type ManagedSnapshot,
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
+
+export const PLUGIN_VERSION = '0.2.8'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 const MAX_RECONNECT_MS = 60_000
@@ -45,8 +48,8 @@ function hostOption(options: Record<string, unknown>): string | null {
   return configured ? normalizeHost(configured) : null
 }
 
-function websocketUrl(host: string): string {
-  const url = new URL('/ws/client', host)
+function websocketUrl(host: string, path = '/ws/client'): string {
+  const url = new URL(path, host)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
   return url.toString()
 }
@@ -66,6 +69,42 @@ export default Plugin.define({
     const authAbort = new AbortController()
     let mcpAccess: McpAccess | null = null
     let mcpTransform: { dispose(): Promise<void> } | null = null
+    // Live status and on-demand events; one set per control connection.
+    let live: { abort: AbortController; feed: StatusFeed; events: EventsSocket } | null = null
+
+    function stopLive(): void {
+      live?.abort.abort()
+      live?.feed.stop()
+      live?.events.close()
+      live = null
+    }
+
+    function startLive(enrollment: Enrollment, current: Channel): void {
+      stopLive()
+      const abort = new AbortController()
+      const feed = new StatusFeed((frame) => {
+        if (socket === current) current.send(frame)
+      })
+      const events = new EventsSocket(
+        websocketUrl(enrollment.host, '/ws/client/events'),
+        () => ({ Authorization: `Bearer ${enrollment.token}`, 'x-osb-plugin': PLUGIN_VERSION }),
+        (session) => sessionLocation(ctx, session),
+      )
+      live = { abort, feed, events }
+      void followLocal(
+        STATUS_TYPES,
+        (event) => feed.apply(event),
+        abort.signal,
+        () => {
+          // Resync after every (re)connect; events in between were lost.
+          void loadSnapshot(localGet)
+            .then((snapshot) => {
+              if (!abort.signal.aborted) feed.reset(snapshot)
+            })
+            .catch(() => undefined)
+        },
+      )
+    }
 
     const registration = await ctx.rpc.register(ManagerConnection, {
       status: async () => status,
@@ -181,7 +220,8 @@ export default Plugin.define({
       const ws = new WebSocket(websocketUrl(enrollment.host), {
         headers: {
           Authorization: `Bearer ${enrollment.token}`,
-          'x-osb-plugin': '0.2.7',
+          'x-osb-plugin': PLUGIN_VERSION,
+          'x-osb-events': '1',
           [COMPRESSION_HEADER]: codecs.join(', '),
           ...(syncEnabled ? { 'x-osb-sync': '1', 'x-osb-access': '1' } : {}),
           ...(syncAuth ? { 'x-osb-sync-auth': '1' } : {}),
@@ -195,16 +235,23 @@ export default Plugin.define({
       ws.on('upgrade', (response) => current.accept(response.headers[COMPRESSION_HEADER]))
 
       ws.on('open', () => {
+        if (socket !== current || stopped) return
         reconnectDelay = 1_000
         setStatus({ state: 'connected' })
+        startLive(enrollment, current)
       })
 
       ws.on('message', (data, isBinary) => current.receive(data, isBinary, handleFrame))
 
       function handleFrame(value: unknown): void {
+        if (socket !== current || stopped) return
         if (!value || typeof value !== 'object') return
         const frame = value as Record<string, unknown>
-        if (frame.type === 'settings') {
+        if (frame.type === 'watch' && Array.isArray(frame.sessions)) {
+          const sessions = frame.sessions.filter((s): s is string => typeof s === 'string')
+          const ticket = typeof frame.ticket === 'string' ? frame.ticket : undefined
+          void live?.events.watch(sessions, ticket).catch(() => undefined)
+        } else if (frame.type === 'settings') {
           void handleSettings(frame as unknown as ManagedSnapshot, enrollment, current, syncAuth)
         } else if (
           frame.type === 'request' &&
@@ -230,6 +277,7 @@ export default Plugin.define({
       ws.on('close', () => {
         if (socket === current) {
           socket = null
+          stopLive()
         }
         if (!stopped) {
           setStatus({ state: 'connecting', message: 'Reconnecting' })
@@ -302,6 +350,7 @@ export default Plugin.define({
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
       }
+      stopLive()
       socket?.socket.close()
       await mcpTransform?.dispose()
       await registration.dispose()
