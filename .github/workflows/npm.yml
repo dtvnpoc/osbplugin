@@ -1,0 +1,88 @@
+# Publishes the standalone installer in setup-osb/ to npm as
+# @thedtvn/osb-setup.
+#
+# Runs when a v* tag is pushed (the tag must match the version in
+# setup-osb/package.json), or manually from the Actions tab. A version that
+# is already on npm is skipped, so reruns are safe.
+#
+# Authentication uses npm trusted publishing (OIDC). On npmjs.com, open the
+# package settings and add a GitHub Actions trusted publisher for
+# dtvnpoc/osbplugin with the workflow file npm.yml. An NPM_TOKEN repository
+# secret (an automation or granular token) also works.
+
+name: npm
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish @thedtvn/osb-setup
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Use npm 11.5.1 or later (needed for trusted publishing)
+        run: |
+          if ! node -e "const [a,b,c]=process.argv[1].split('.').map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)" "$(npm --version)"; then
+            npm install -g npm@11
+          fi
+          npm --version
+      - run: npm ci
+      - name: Check that the committed installer is current
+        run: |
+          npm run build:installer
+          git diff --exit-code -- bin/install.mjs setup-osb/install.mjs setup-osb/jsonc-parser.LICENSE.md
+      - run: npm run check
+      - run: npm test
+      - name: Resolve the version
+        id: version
+        run: |
+          name=$(node -p "require('./setup-osb/package.json').name")
+          version=$(node -p "require('./setup-osb/package.json').version")
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match setup-osb/package.json version $version"
+            exit 1
+          fi
+          echo "spec=$name@$version" >> "$GITHUB_OUTPUT"
+          # A missing version prints nothing; a missing package fails.
+          published=$(npm view "$name@$version" version 2>/dev/null || true)
+          if [ "$published" = "$version" ]; then
+            echo "$name@$version is already on npm; nothing to publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish
+        if: steps.version.outputs.publish == 'true'
+        run: npm publish ./setup-osb --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Confirm the release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          SPEC: ${{ steps.version.outputs.spec }}
+        run: |
+          for _ in 1 2 3 4 5 6; do
+            if [ -n "$(npm view "$SPEC" version 2>/dev/null)" ]; then
+              echo "Published $SPEC"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$SPEC is not visible on npm yet"
+          exit 1

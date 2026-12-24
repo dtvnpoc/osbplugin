@@ -4,8 +4,8 @@
   "description": "Standalone installer for the OSB Manager OpenCode plugin",
   "type": "module",
   "bin": {
-    "osb-setup": "./install.mjs",
-    "setup-osb": "./install.mjs"
+    "osb-setup": "install.mjs",
+    "setup-osb": "install.mjs"
   },
   "files": [
     "install.mjs",
@@ -16,7 +16,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/dtvnpoc/osbplugin.git",
+    "url": "git+https://github.com/dtvnpoc/osbplugin.git",
     "directory": "setup-osb"
   },
   "engines": {

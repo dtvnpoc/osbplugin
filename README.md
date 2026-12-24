@@ -134,3 +134,5 @@ node bin/osbplugin.js install --host http://127.0.0.1:8080 --package "$PWD"
 ```
 
 To regenerate the dependency-free installer after editing the CLI, run `npm run build:installer`; commit `bin/install.mjs` and the generated files in `setup-osb/` alongside the source. Run `npm pack ./setup-osb` to create the release tarball.
+
+Pushing a `v*` tag runs `.github/workflows/npm.yml`, which publishes `setup-osb` to npm as `@thedtvn/osb-setup`. The tag must match the version in `setup-osb/package.json`, and a version already on npm is skipped. The workflow uses npm trusted publishing: in the package settings on npmjs.com, add a GitHub Actions trusted publisher for `dtvnpoc/osbplugin` with the workflow `npm.yml`. An `NPM_TOKEN` repository secret also works.
