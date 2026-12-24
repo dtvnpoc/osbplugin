@@ -12,6 +12,7 @@ import {
   saveEnrollment,
   type Enrollment,
 } from './enrollment.js'
+import { attachBrowserTunnel } from './browser-tunnel.js'
 import { attachEventStream } from './event-stream.js'
 import { attachPty } from './pty.js'
 import { callOpenCode, localGet, sessionLocation } from './opencode-api.js'
@@ -27,7 +28,7 @@ import {
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-export const PLUGIN_VERSION = '0.2.104'
+export const PLUGIN_VERSION = '0.2.105'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 const MAX_RECONNECT_MS = 60_000
@@ -272,6 +273,13 @@ export default Plugin.define({
               enrollment.host,
               frame.type === 'raw-events.open' ? '/ws/client/raw-events' : '/ws/client/session-log',
             ),
+            enrollment.token,
+            frame,
+            live.abort.signal,
+          )
+        } else if (frame.type === 'browser-tunnel.open' && live) {
+          attachBrowserTunnel(
+            websocketUrl(enrollment.host, '/ws/client/browser-tunnel'),
             enrollment.token,
             frame,
             live.abort.signal,
