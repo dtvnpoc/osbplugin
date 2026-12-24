@@ -27,7 +27,7 @@ import {
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-export const PLUGIN_VERSION = '0.2.102'
+export const PLUGIN_VERSION = '0.2.103'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 const MAX_RECONNECT_MS = 60_000
@@ -253,9 +253,12 @@ export default Plugin.define({
           const sessions = frame.sessions.filter((s): s is string => typeof s === 'string')
           const ticket = typeof frame.ticket === 'string' ? frame.ticket : undefined
           void live?.events.watch(sessions, ticket).catch(() => undefined)
-        } else if (frame.type === 'pty.open' && live) {
+        } else if ((frame.type === 'pty.open' || frame.type === 'persistent-pty.open') && live) {
           attachPty(
-            websocketUrl(enrollment.host, '/ws/client/pty'),
+            websocketUrl(
+              enrollment.host,
+              frame.type === 'persistent-pty.open' ? '/ws/client/persistent-pty' : '/ws/client/pty',
+            ),
             enrollment.token,
             frame,
             live.abort.signal,

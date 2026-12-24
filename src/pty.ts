@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import WebSocket from 'ws'
 import { ownServer } from './sync-auth.js'
@@ -11,16 +12,19 @@ export function attachPty(
   frame: Record<string, unknown>,
   signal: AbortSignal,
 ): void {
-  const { ticket, ptyID, directory, cursor } = frame
+  const { ticket, ptyID, directory, cursor, sessionID } = frame
+  const persistent = frame.type === 'persistent-pty.open'
   if (
     typeof ticket !== 'string' ||
     !/^[\w-]{32,128}$/.test(ticket) ||
     typeof ptyID !== 'string' ||
     !/^pty[\w-]{1,200}$/.test(ptyID) ||
-    typeof directory !== 'string' ||
-    !isAbsolute(directory) ||
-    directory.length > 4096 ||
-    /[\x00-\x1f]/.test(directory) ||
+    (persistent
+      ? typeof sessionID !== 'string' || !/^ses[\w-]{1,200}$/.test(sessionID)
+      : typeof directory !== 'string' ||
+        !isAbsolute(directory) ||
+        directory.length > 4096 ||
+        /[\x00-\x1f]/.test(directory)) ||
     typeof cursor !== 'number' ||
     !Number.isSafeInteger(cursor) ||
     cursor < 0 ||
@@ -37,6 +41,84 @@ export function attachPty(
   const controller = new AbortController()
   let outputCursor = cursor
   let initialized = false
+  let controllerRole = !persistent
+  let size = { cols: 80, rows: 24 }
+  const attachmentID = persistent ? randomUUID() : undefined
+  let tail = Buffer.alloc(0)
+  function persistentInput(input?: string) {
+    if (!local || !controllerRole) return
+    const bytes = input === undefined ? Buffer.alloc(0) : Buffer.from(input)
+    const frame = Buffer.alloc(5 + bytes.length)
+    frame[0] = input === undefined ? 0 : 1
+    frame.writeUInt16BE(size.cols, 1)
+    frame.writeUInt16BE(size.rows, 3)
+    bytes.copy(frame, 5)
+    local.send(frame)
+  }
+
+  function role(next: unknown) {
+    if (next !== 'controller' && next !== 'observer') return
+    controllerRole = next === 'controller'
+    send({ type: 'role', role: next })
+    if (initialized && controllerRole) persistentInput()
+  }
+
+  function persistentMeta(text: string) {
+    const msg = JSON.parse(text)
+    if (msg.type === 'attached') {
+      role(msg.role)
+      if (msg.replay?.truncated && Number.isSafeInteger(msg.replay.availableOffset)) {
+        outputCursor = msg.replay.availableOffset
+        tail = Buffer.alloc(0)
+        send({ type: 'reset', cursor: outputCursor })
+      }
+    } else if (msg.type === 'replay_complete' && Number.isSafeInteger(msg.endOffset)) {
+      // Pending UTF-8 bytes will be rendered with the next chunk, so don't acknowledge them yet.
+      outputCursor = msg.endOffset - tail.length
+      send({ type: 'cursor', cursor: outputCursor })
+      initialized = true
+      send({ type: 'ready' })
+    } else if (msg.type === 'controller_changed') {
+      if (msg.attachmentID) role(msg.attachmentID === attachmentID ? 'controller' : 'observer')
+      else role('observer')
+    } else if (msg.type === 'exited') {
+      send({ type: 'exit', exitCode: msg.exitCode })
+      relay.close()
+    }
+  }
+
+  function persistentOutput(bytes: Buffer) {
+    const buffer = Buffer.concat([tail, bytes])
+    // A binary frame can split UTF-8 mid-character; keep at most three incomplete bytes.
+    let boundary = buffer.length
+    let lead = boundary - 1
+    while (lead >= Math.max(0, boundary - 4) && (buffer[lead] & 0xc0) === 0x80) lead--
+    if (lead >= 0 && lead < boundary) {
+      const byte = buffer[lead]
+      const width =
+        byte >= 0xf0 && byte <= 0xf4
+          ? 4
+          : byte >= 0xe0 && byte <= 0xef
+            ? 3
+            : byte >= 0xc2 && byte <= 0xdf
+              ? 2
+              : 1
+      if (width > boundary - lead) boundary = lead
+    }
+    tail = Buffer.from(buffer.subarray(boundary))
+    const text = buffer.subarray(0, boundary).toString('utf8')
+    const chunks = text.match(/[^]{1,8192}/gu) ?? []
+    for (let i = 0; i < chunks.length; i++) {
+      // The final part acknowledges the whole binary frame; a lost partial delivery is replayed.
+      const final = i === chunks.length - 1
+      if (initialized && final) outputCursor += boundary
+      send({
+        type: 'output',
+        data: chunks[i],
+        ...(initialized && final ? { cursor: outputCursor } : {}),
+      })
+    }
+  }
   let resize: { cols: number; rows: number } | undefined
   let resizing = false
   let updateSize: ((size: { cols: number; rows: number }) => Promise<void>) | undefined
@@ -89,7 +171,8 @@ export function attachPty(
     }
     if (input?.type === 'input' && typeof input.data === 'string' && input.data.length <= 16_384) {
       if (local.bufferedAmount > MAX_BUFFER) return fail('Terminal input is backed up')
-      local.send(input.data)
+      if (persistent) persistentInput(input.data)
+      else local.send(input.data)
     } else if (input?.type === 'resize') {
       const { cols, rows } = input
       if (
@@ -102,8 +185,13 @@ export function attachPty(
         rows > 0 &&
         rows <= 300
       ) {
-        resize = { cols, rows }
-        void resizeLoop()
+        if (persistent) {
+          size = { cols, rows }
+          persistentInput()
+        } else {
+          resize = { cols, rows }
+          void resizeLoop()
+        }
       }
     }
   })
@@ -114,8 +202,11 @@ export function attachPty(
 
   async function openLocal() {
     const { origin, password } = await ownServer()
-    const params = new URLSearchParams({ 'location[directory]': directory as string })
-    const endpoint = `${origin}/api/pty/${encodeURIComponent(ptyID as string)}`
+    const params = persistent
+      ? new URLSearchParams()
+      : new URLSearchParams({ 'location[directory]': directory as string })
+    const prefix = persistent ? '/api/experimental/persistent-pty' : '/api/pty'
+    const endpoint = `${origin}${prefix}/${encodeURIComponent(ptyID as string)}`
     const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`
     const request = (path: string, init: RequestInit = {}) =>
       fetch(`${endpoint}${path}?${params}`, {
@@ -131,7 +222,14 @@ export function attachPty(
       return
     }
     if (!info.ok) throw new Error('terminal info')
-    const { data } = (await info.json()) as { data: { status: string; exitCode?: number } }
+    const { data } = (await info.json()) as {
+      data: { status: string; exitCode?: number; sessionID?: string }
+    }
+    if (persistent && data.sessionID !== sessionID) {
+      send({ type: 'error', message: 'Terminal does not belong to this session' })
+      relay.close(1008)
+      return
+    }
     if (data.status === 'exited') {
       send({ type: 'exit', exitCode: data.exitCode })
       relay.close()
@@ -141,6 +239,10 @@ export function attachPty(
     const url = new URL(`${endpoint}/connect?${params}`)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     url.searchParams.set('cursor', String(cursor))
+    if (attachmentID) {
+      url.searchParams.set('attachment_id', attachmentID)
+      url.searchParams.set('input_protocol', '1')
+    }
     if (controller.signal.aborted) return
     updateSize = async (size) => {
       const response = await request('', {
@@ -163,6 +265,15 @@ export function attachPty(
         : Array.isArray(raw)
           ? Buffer.concat(raw)
           : Buffer.from(raw)
+      if (persistent) {
+        try {
+          if (binary) persistentOutput(bytes)
+          else persistentMeta(bytes.toString('utf8'))
+        } catch {
+          fail('Invalid persistent terminal frame')
+        }
+        return
+      }
       if (binary && bytes[0] === 0) {
         try {
           const { cursor: absolute } = JSON.parse(bytes.subarray(1).toString('utf8'))
@@ -187,7 +298,7 @@ export function attachPty(
     })
     local.on('close', (code) => {
       if (controller.signal.aborted || relay.readyState !== WebSocket.OPEN) return
-      if (code === 1000 || code === 4404) {
+      if (!persistent && (code === 1000 || code === 4404)) {
         send({ type: 'exit' })
         relay.close()
       } else {
