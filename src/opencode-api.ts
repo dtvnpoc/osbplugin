@@ -41,6 +41,8 @@ export type RemoteSessionSummary = {
 }
 
 export type RemoteSession = RemoteSessionSummary & {
+  idleAt?: number
+  viewedAt?: number
   agent: string | null
   model: { providerID: string; id: string; variant?: string } | null
   cost: number
@@ -192,6 +194,8 @@ function describeSession(
 ): RemoteSession {
   return {
     ...summarizeSession(session, directory),
+    idleAt: session.time.idle,
+    viewedAt: session.time.viewed,
     agent: session.agent ?? null,
     model: session.model
       ? {
@@ -766,6 +770,7 @@ async function sessionPage(ctx: Context, params: Params) {
 // not for remote use; streams and sockets need a live connection instead.
 // The bridge's own RPC (authorize) would enroll a second client.
 const BLOCKED_API = [
+  /^\/api\/experimental\/voice\/session\/?$/,
   /^\/api\/pair(\/|$)/,
   /^\/auth\//,
   /^\/api\/debug\//,

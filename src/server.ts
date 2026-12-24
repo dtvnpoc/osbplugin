@@ -1,4 +1,4 @@
-﻿import { Plugin } from '@opencode/plugin'
+import { Plugin } from '@opencode/plugin'
 import { hostname, homedir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
@@ -12,6 +12,7 @@ import {
   saveEnrollment,
   type Enrollment,
 } from './enrollment.js'
+import { attachVoice } from './voice.js'
 import { attachBrowserPreview } from './browser-attachment.js'
 import { attachBrowserTunnel } from './browser-tunnel.js'
 import { attachEventStream } from './event-stream.js'
@@ -25,11 +26,12 @@ import {
   readPaths,
   credentialRecords,
   digest,
+  withRuntimeMcp,
   type ManagedSnapshot,
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-export const PLUGIN_VERSION = '0.2.106'
+export const PLUGIN_VERSION = '0.2.107'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 const MAX_RECONNECT_MS = 60_000
@@ -145,6 +147,13 @@ export default Plugin.define({
       socket?.send(value)
     }
 
+    /** Reports synced runtime MCP servers as part of the main config they came from. */
+    function runtimeView(path: string, data: Buffer): Buffer {
+      return mcpAccess && process.env.OSB_SHARED_CONFIG !== '1'
+        ? withRuntimeMcp(path, data, mcpAccess.servers())
+        : data
+    }
+
     async function handleSettings(
       frame: ManagedSnapshot,
       enrollment: Enrollment,
@@ -155,7 +164,17 @@ export default Plugin.define({
       try {
         // Older managers send no MCP rules; keep the saved ones then.
         if (mcpAccess && 'mcp' in frame) await mcpAccess.update(ctx, frame.mcp)
-        const result = await applyManagedSettings(ctx, syncRoot(), frame, enrollment, syncAuth)
+        const access = mcpAccess
+        const result = await applyManagedSettings(ctx, syncRoot(), frame, enrollment, syncAuth, {
+          // A sandbox reads the shared config directly; nothing there is written locally.
+          mcp:
+            access && process.env.OSB_SHARED_CONFIG !== '1'
+              ? (servers) => access.setServers(servers)
+              : undefined,
+          view: runtimeView,
+        })
+        // Another project instance may have saved new servers while this file was unchanged.
+        if (access && (await access.refresh())) await ctx.mcp.reload()
         if (socket === current)
           send({ type: 'settings_applied', revision: frame.revision, ...result })
       } catch {
@@ -189,9 +208,9 @@ export default Plugin.define({
         }
         const result =
           frame.method === 'sync.scan'
-            ? await scan(configRoot(), params.patterns)
+            ? await scan(configRoot(), params.patterns, runtimeView)
             : frame.method === 'sync.read'
-              ? await readPaths(configRoot(), params.paths)
+              ? await readPaths(configRoot(), params.paths, runtimeView)
               : frame.method === 'sync.credentials'
                 ? await pullCredentials(ctx, await credentialRecords(syncRoot(), enrollment.host))
                 : await callOpenCode(ctx, frame.method, params)
@@ -277,6 +296,14 @@ export default Plugin.define({
             enrollment.token,
             frame,
             live.abort.signal,
+          )
+        } else if (frame.type === 'voice.open' && live) {
+          attachVoice(
+            websocketUrl(enrollment.host, '/ws/client/voice'),
+            enrollment.token,
+            frame,
+            live.abort.signal,
+            (sessionID) => sessionLocation(ctx, sessionID),
           )
         } else if (frame.type === 'browser-attachment.open' && live) {
           const currentLive = live
@@ -376,7 +403,7 @@ export default Plugin.define({
       host = hostOption(ctx.options)
       if (host && syncEnabled) {
         // Apply saved MCP rules before OpenCode starts any server.
-        mcpAccess = new McpAccess(digest(`${host}\n${configRoot()}`))
+        mcpAccess = new McpAccess(digest(`${host}\n${configRoot()}`), configRoot())
         await mcpAccess.load()
         mcpTransform = await mcpAccess.register(ctx)
       }

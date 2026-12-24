@@ -1,6 +1,6 @@
 {
   "name": "osbplugin",
-  "version": "0.2.106",
+  "version": "0.2.107",
   "description": "Connect OpenCode V2 to an OSB Manager over an outbound authenticated WebSocket.",
   "type": "module",
   "bin": {
@@ -27,6 +27,7 @@
     "@opencode/plugin": "2.6.7",
     "@opencode/plugin-browser": "2.6.7",
     "jsonc-parser": "^3.3.1",
+    "parse5": "7.3.0",
     "ws": "^8.18.3"
   },
   "devDependencies": {

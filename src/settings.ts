@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { parseRuntimeMcp } from './access.js'
 import { enrollmentDirectory, normalizeHost, type Enrollment } from './enrollment.js'
 import { applyCredentials, type CredentialRecord, type Credential } from './sync-auth.js'
 
@@ -27,7 +28,14 @@ export type ManagedSnapshot = {
   /** MCP state for this computer by server name; see access.ts. */
   mcp?: unknown
 }
-type FileRecord = { manifest: string; local: string; skill?: string }
+type FileRecord = { manifest: string; local: string; skill?: string; runtimeMcp?: true }
+type RuntimeServers = { servers: Record<string, unknown>; timeout?: Record<string, unknown> }
+export type ApplyOptions = {
+  /** Receives synced MCP servers kept out of the config file. Returns whether they changed. */
+  mcp?: (value: RuntimeServers) => Promise<boolean>
+  /** How files are shown by `sync.read`; conflict digests must match what the manager reads. */
+  view?: (path: string, data: Buffer) => Buffer
+}
 type RecordState = {
   files: Record<string, FileRecord>
   credentials: Record<string, CredentialRecord>
@@ -167,7 +175,8 @@ export function fileEntry(path: string, data: Buffer): FileEntry {
   }
   return { path, sha256: digest(data), size: data.length, binary }
 }
-export async function scan(root: string, input: unknown) {
+type View = (path: string, data: Buffer) => Buffer
+export async function scan(root: string, input: unknown, view: View = (_, data) => data) {
   const patterns = validatePatterns(input),
     files: FileEntry[] = [],
     skipped: { path: string; reason: string }[] = []
@@ -187,8 +196,9 @@ export async function scan(root: string, input: unknown) {
       }
       if (!entry.isFile() || !matches(path, patterns)) continue
       try {
-        const data = await safeRead(join(root, path))
-        if (!data) continue
+        const raw = await safeRead(join(root, path))
+        if (!raw) continue
+        const data = view(path, raw)
         if (files.length >= 1000 || bytes + data.length > 20 * MiB) {
           if (skipped.length < 200) skipped.push({ path, reason: 'limit' })
           continue
@@ -204,7 +214,7 @@ export async function scan(root: string, input: unknown) {
   await walk(resolve(root), '')
   return { files, skipped }
 }
-export async function readPaths(root: string, paths: unknown) {
+export async function readPaths(root: string, paths: unknown, view: View = (_, data) => data) {
   if (!Array.isArray(paths) || paths.length > 1000 || !paths.every(isSafeConfigPath))
     throw new Error('invalid_paths')
   const files = []
@@ -217,6 +227,7 @@ export async function readPaths(root: string, paths: unknown) {
       continue
     }
     if (!data) continue
+    data = view(path, data)
     bytes += data.length
     if (bytes > MiB) throw new Error('read_limit')
     files.push({ ...fileEntry(path, data), base64: data.toString('base64') })
@@ -289,9 +300,11 @@ function target(path: string, incoming: Buffer, old: Buffer | null) {
   if (!config(path)) return incoming
   const next = parseObject(incoming),
     existing = old ? parseObject(old) : {}
+  const bridges = Array.isArray(existing.plugins) ? existing.plugins.filter(bridge) : []
   const plugins = [
     ...(Array.isArray(next.plugins) ? next.plugins.filter((p) => !bridge(p)) : []),
-    ...(Array.isArray(existing.plugins) ? existing.plugins.filter(bridge) : []),
+    // Older syncs could leave the same local entry twice; keep one.
+    ...new Map(bridges.map((entry) => [JSON.stringify(entry), entry])).values(),
   ]
   if (!plugins.length && !('plugins' in next)) return incoming
   return Buffer.from(
@@ -302,6 +315,52 @@ function target(path: string, incoming: Buffer, old: Buffer | null) {
       }),
     ),
   )
+}
+const FORMAT = { formattingOptions: { insertSpaces: true, tabSize: 2, eol: '\n' } }
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value)
+/**
+ * Moves synced MCP servers out of an incoming main config so the plugin can
+ * add them at runtime. Returns null when the config cannot be split safely;
+ * the caller then writes the file unchanged, as before.
+ */
+export function splitRuntimeMcp(
+  path: string,
+  incoming: Buffer,
+): { data: Buffer; mcp: RuntimeServers } | null {
+  if (!config(path)) return null
+  const mcp = parseObject(incoming).mcp
+  if (mcp === undefined) return { data: incoming, mcp: { servers: {} } }
+  if (!isObject(mcp)) return null
+  const runtime = parseRuntimeMcp({ servers: mcp.servers ?? {}, timeout: mcp.timeout })
+  if (!runtime) return null
+  if (mcp.servers === undefined) return { data: incoming, mcp: runtime }
+  let text = incoming.toString()
+  text = applyEdits(text, modify(text, ['mcp', 'servers'], undefined, FORMAT))
+  const rest = parseObject(Buffer.from(text)).mcp
+  if (isObject(rest) && !Object.keys(rest).length)
+    text = applyEdits(text, modify(text, ['mcp'], undefined, FORMAT))
+  return { data: Buffer.from(text), mcp: runtime }
+}
+/**
+ * Shows runtime MCP servers in a main config read for the manager, so a
+ * pull or import still sees them. Servers in the file take precedence.
+ */
+export function withRuntimeMcp(path: string, data: Buffer, servers: Record<string, unknown>) {
+  if (!config(path) || !Object.keys(servers).length) return data
+  let value: Record<string, unknown>
+  try {
+    value = parseObject(data)
+  } catch {
+    return data
+  }
+  const local = isObject(value.mcp) && isObject(value.mcp.servers) ? value.mcp.servers : {}
+  let text = data.toString()
+  for (const [name, server] of Object.entries(servers)) {
+    if (Object.hasOwn(local, name)) continue
+    text = applyEdits(text, modify(text, ['mcp', 'servers', name], server, FORMAT))
+  }
+  return Buffer.from(text)
 }
 async function atomic(path: string, data: Buffer) {
   await safeDirectory(dirname(path), true)
@@ -444,10 +503,22 @@ export function applyManagedSettings(
   frame: ManagedSnapshot,
   enrollment: Enrollment,
   syncAuth: boolean,
+  options: ApplyOptions = {},
 ): Promise<SyncResult> {
+  // Synced MCP servers are added at runtime instead of written to the file.
+  const runtime = async (path: string, downloaded: Buffer) => {
+    if (!options.mcp || !config(path)) return { incoming: downloaded, mcp: undefined }
+    const split = splitRuntimeMcp(path, downloaded)
+    // Malformed servers stay in the file, as before, so OpenCode reports them.
+    return { incoming: split?.data ?? downloaded, mcp: split?.mcp ?? { servers: {} } }
+  }
+  const shown = (path: string, data: Buffer) => (options.view ? options.view(path, data) : data)
+  const stamp = (path: string, data: Buffer) => fileEntry(path, shown(path, data))
+  const reviewed = (path: string, data: Buffer) => digest(shown(path, data))
   const task = queue.then(async () => {
     const result: SyncResult = { error: null, conflicts: [] }
     let changed = false
+    let mcpChanged = false
     const key = digest(`${normalizeHost(enrollment.host)}\n${resolve(root)}`),
       dir = resolve(enrollmentDirectory()),
       record = join(dir, `sync-${key}.json`),
@@ -491,16 +562,17 @@ export function applyManagedSettings(
               // Both files participate in OpenCode's configuration. Never silently
               // leave an overriding file behind; require review of both copies.
               if (
-                force.get('opencode.json') !== digest(json) ||
-                force.get('opencode.jsonc') !== digest(jsonc)
+                force.get('opencode.json') !== reviewed('opencode.json', json) ||
+                force.get('opencode.jsonc') !== reviewed('opencode.jsonc', jsonc)
               ) {
-                result.conflicts.push(
-                  fileEntry('opencode.json', json),
-                  fileEntry('opencode.jsonc', jsonc),
-                )
+                result.conflicts.push(stamp('opencode.json', json), stamp('opencode.jsonc', jsonc))
                 continue
               }
-              const incoming = await download(enrollment, f)
+              const { incoming, mcp } = await runtime(
+                'opencode.jsonc',
+                await download(enrollment, f),
+              )
+              if (mcp && (await options.mcp!(mcp))) mcpChanged = true
               const bridges = [json, jsonc].flatMap((data) => {
                 const plugins = parseObject(data).plugins
                 return Array.isArray(plugins) ? plugins.filter(bridge) : []
@@ -519,6 +591,7 @@ export function applyManagedSettings(
               state.files['opencode.jsonc'] = {
                 manifest: f.sha256,
                 local: semantic('opencode.jsonc', next),
+                ...(mcp ? { runtimeMcp: true as const } : {}),
               }
               present.add('opencode.jsonc')
               changed = true
@@ -530,26 +603,38 @@ export function applyManagedSettings(
             old = await safeRead(path),
             rec = state.files[localPath],
             local = old && semantic(localPath, old)
-          if (old && rec?.manifest === f.sha256 && rec.local === local) continue
-          const incoming = await download(enrollment, f)
+          // Configs written before runtime MCP still contain synced servers: move them once.
+          const migrate = !!options.mcp && config(localPath) && !rec?.runtimeMcp
+          if (old && rec?.manifest === f.sha256 && rec.local === local && !migrate) continue
+          const downloaded = await download(enrollment, f)
+          const { incoming, mcp } = await runtime(localPath, downloaded)
           const next = target(localPath, incoming, old)
           const nextHash = semantic(localPath, next)
           if (
             old &&
             local !== nextHash &&
+            // A file already matching the shared copy, servers included, is not a local edit.
+            (!mcp || local !== semantic(localPath, target(localPath, downloaded, old))) &&
             rec?.local !== local &&
             rec?.local !== previousSemantic(localPath, old) &&
             !emptyConfig(f.path, old) &&
-            force.get(localPath) !== digest(old)
+            force.get(localPath) !== reviewed(localPath, old)
           ) {
-            result.conflicts.push(fileEntry(localPath, old))
+            result.conflicts.push(stamp(localPath, old))
             continue
           }
+          // Register servers before the file loses them, so a config watcher reload keeps them.
+          if (mcp && (await options.mcp!(mcp))) mcpChanged = true
           if (!old || local !== nextHash) {
             await replace(path, old, next)
             changed = true
           }
-          state.files[localPath] = { manifest: f.sha256, local: nextHash, skill: f.skill }
+          state.files[localPath] = {
+            manifest: f.sha256,
+            local: nextHash,
+            skill: f.skill,
+            ...(mcp ? { runtimeMcp: true as const } : {}),
+          }
         } catch (e) {
           result.error =
             (e as Error).message === 'blob_fetch_failed' ? 'blob_fetch_failed' : 'apply_failed'
@@ -565,14 +650,22 @@ export function applyManagedSettings(
           const path = join(root, p),
             old = await safeRead(path)
           if (old) {
-            if (semantic(p, old) !== rec.local && force.get(p) !== digest(old)) {
-              result.conflicts.push(fileEntry(p, old))
+            if (semantic(p, old) !== rec.local && force.get(p) !== reviewed(p, old)) {
+              result.conflicts.push(stamp(p, old))
               continue
             }
             await replace(path, old, null)
             changed = true
           }
           delete state.files[p]
+        } catch {
+          result.error = 'apply_failed'
+        }
+      }
+      // The shared config no longer includes a main config: stop its runtime servers.
+      if (options.mcp && !frame.files.some((f) => config(f.path))) {
+        try {
+          if (await options.mcp({ servers: {} })) mcpChanged = true
         } catch {
           result.error = 'apply_failed'
         }
@@ -594,6 +687,7 @@ export function applyManagedSettings(
           domain.reload(),
         ),
       )
+    else if (mcpChanged) await ctx.mcp.reload().catch(() => {})
     return result
   })
   queue = task.catch(() => {})
