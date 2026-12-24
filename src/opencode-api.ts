@@ -19,6 +19,7 @@ type SessionMessage = Awaited<ReturnType<Context['session']['context']>>[number]
 const MAX_MESSAGES = 200
 const MAX_TEXT = 32 * 1024
 const MAX_TOOL_OUTPUT = 4 * 1024
+const GOAL_KEY = 'osb-goal'
 const ID_LENGTH = 256
 
 const TITLE_PROMPT =
@@ -59,6 +60,11 @@ export type RemoteToolCall = {
   title: string
   output: string
   error?: string
+  /** Short scalar inputs (path, command, pattern...), for a readable header. */
+  input?: Record<string, string | number | boolean>
+  /** Unified diff for edit/write tools, from the tool's metadata. */
+  diff?: string
+  exit?: number
 }
 
 export type RemoteMessage = {
@@ -88,6 +94,8 @@ export type RemoteFormField = {
   required?: boolean
   placeholder?: string
   options?: { value: string; label: string; description?: string }[]
+  /** Options are suggestions; a typed answer is allowed too. */
+  custom?: boolean
   default?: string | number | boolean | string[]
 }
 
@@ -203,7 +211,18 @@ function describeSession(
   }
 }
 
-const TITLE_KEYS = ['description', 'command', 'filePath', 'path', 'pattern', 'url', 'query']
+const TITLE_KEYS = [
+  'description',
+  'command',
+  'filePath',
+  'path',
+  'pattern',
+  'url',
+  'query',
+  'id',
+  'name',
+  'agent',
+]
 
 function toolTitle(input: unknown): string {
   if (typeof input === 'string') {
@@ -219,7 +238,36 @@ function toolTitle(input: unknown): string {
       return truncate(record[key] as string, 200)
     }
   }
-  return truncate(JSON.stringify(record), 120)
+  return ''
+}
+
+/** Scalar inputs only, each bounded, so a tool row never shows raw JSON. */
+function toolInput(input: unknown): Record<string, string | number | boolean> | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined
+  const out: Record<string, string | number | boolean> = {}
+  let count = 0
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (count >= 8 || key.length > 64) break
+    if (typeof value === 'string') out[key] = truncate(value, key === 'command' ? 2000 : 400)
+    else if (typeof value === 'number' || typeof value === 'boolean') out[key] = value
+    else continue
+    count++
+  }
+  return count ? out : undefined
+}
+
+function toolDiff(metadata: unknown): string | undefined {
+  if (!metadata || typeof metadata !== 'object') return undefined
+  const record = metadata as { diff?: unknown; files?: unknown }
+  if (typeof record.diff === 'string') return truncate(record.diff, MAX_TOOL_OUTPUT * 4)
+  if (Array.isArray(record.files)) {
+    const patches = record.files
+      .map((f: { patch?: unknown }) => (typeof f?.patch === 'string' ? f.patch : ''))
+      .filter(Boolean)
+      .join('\n')
+    return patches ? truncate(patches, MAX_TOOL_OUTPUT * 4) : undefined
+  }
+  return undefined
 }
 
 type ToolPart = Extract<
@@ -255,6 +303,13 @@ function projectTool(part: ToolPart): RemoteToolCall {
     title: toolTitle(state.input),
     output: 'content' in state ? toolOutput(state.content) : '',
   }
+  const input = toolInput(state.input)
+  if (input) tool.input = input
+  const metadata = 'metadata' in state ? (state as { metadata?: unknown }).metadata : undefined
+  const diff = toolDiff(metadata)
+  if (diff) tool.diff = diff
+  const exit = (metadata as { exit?: unknown } | undefined)?.exit
+  if (typeof exit === 'number') tool.exit = exit
   if (state.status === 'error') {
     tool.error = state.error.message
   }
@@ -385,6 +440,9 @@ function projectField(field: FormFieldInfo): RemoteFormField | null {
       if (field.options) {
         projected.options = field.options
       }
+      if (field.custom) {
+        projected.custom = true
+      }
       if (field.default !== undefined) {
         projected.default = field.default
       }
@@ -478,7 +536,7 @@ export async function localGet<T>(path: string, directory?: string): Promise<T> 
 }
 
 async function localRequest<T>(
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
   options: { directory?: string; body?: unknown } = {},
 ): Promise<T | undefined> {
@@ -614,7 +672,7 @@ function trimDiffs(diffs: FileDiff[] | undefined) {
 const ATTACHMENT_MIME = /^(image\/[a-z0-9.+-]+|text\/[a-z0-9.+-]+|application\/(pdf|json))$/
 // Must fit with the prompt in one 2 MiB socket message (as base64).
 const MAX_ATTACHMENTS_BYTES = 1400 * 1024
-function attachments(params: Params) {
+function attachments(params: Params, text: string) {
   const value = params.attachments
   if (value === undefined) return []
   if (!Array.isArray(value) || value.length > 10) throw new Error('Invalid attachments')
@@ -635,7 +693,26 @@ function attachments(params: Params) {
       throw new Error('Invalid attachment')
     total += (data.length * 3) / 4 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0)
     if (total > MAX_ATTACHMENTS_BYTES) throw new Error('Attachments exceed 1.4 MiB')
-    return { uri: `data:${mime};base64,${data}`, name }
+    const { start, end } = (item ?? {}) as Record<string, unknown>
+    // Optional inline `@name` token, like OpenCode Desktop's pasted images.
+    let mention: Mention | undefined
+    if (start !== undefined || end !== undefined) {
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        (start as number) < 0 ||
+        (end as number) <= (start as number) ||
+        (end as number) > text.length ||
+        text[start as number] !== '@'
+      )
+        throw new Error('Invalid attachment mention')
+      mention = {
+        start: start as number,
+        end: end as number,
+        text: text.slice(start as number, end as number),
+      }
+    }
+    return { uri: `data:${mime};base64,${data}`, name, ...(mention ? { mention } : {}) }
   })
 }
 
@@ -683,7 +760,133 @@ async function sessionPage(ctx: Context, params: Params) {
   return { sessions, next: page.data.length === 100 ? (page.cursor.next ?? null) : null }
 }
 
+/* ---------- generic passthrough to OpenCode's HTTP API ---------- */
+
+// Pairing hands out full access to this server, auth links and heap dumps are
+// not for remote use; streams and sockets need a live connection instead.
+// The bridge's own RPC (authorize) would enroll a second client.
+const BLOCKED_API = [
+  /^\/api\/pair(\/|$)/,
+  /^\/auth\//,
+  /^\/api\/debug\//,
+  /^\/api\/rpc\/osbplugin(\/|$)/,
+]
+const STREAMING_API = [
+  /^\/api\/event$/,
+  /\/connect$/,
+  /^\/api\/experimental\/session\/[^/]+\/log$/,
+  /^\/api\/experimental\/browser\/tunnel$/,
+]
+const MAX_API_RESPONSE = 1536 * 1024
+
+function apiPath(params: Params): string {
+  const path = requiredText(params, 'path', 2048)
+  // Validate decoded segments as well: URL normalization must not change the route
+  // that the policy checked. Preserve the original encoding for the actual call.
+  const segments = path.split('/').map((part) => {
+    try {
+      return decodeURIComponent(part)
+    } catch {
+      throw new Error('Invalid API path')
+    }
+  })
+  const decoded = segments.join('/')
+  if (
+    !path.startsWith('/api/') ||
+    path.includes('?') ||
+    path.includes('#') ||
+    path.includes('\\') ||
+    /[\x00-\x20]/.test(path) ||
+    segments.some((part) => part === '..' || part === '.' || /[\\/?#\x00-\x1f]/.test(part))
+  )
+    throw new Error('Invalid API path')
+  if (BLOCKED_API.some((re) => re.test(decoded)))
+    throw new Error('This API is not available remotely')
+  if (STREAMING_API.some((re) => re.test(decoded)))
+    throw new Error('This API needs a live connection')
+  return path
+}
+
+function apiQuery(params: Params): string {
+  const value = params.query
+  if (value === undefined) return ''
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid query')
+  const query = new URLSearchParams()
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    for (const one of Array.isArray(item) ? item : [item]) {
+      if (typeof one !== 'string' && typeof one !== 'number' && typeof one !== 'boolean')
+        throw new Error('Invalid query')
+      query.append(key, String(one))
+    }
+  }
+  const text = query.toString()
+  return text ? `?${text}` : ''
+}
+
+async function apiRequest(params: Params) {
+  const method = params.method
+  if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method as string))
+    throw new Error('Invalid method')
+  const path = apiPath(params)
+  const directory = optionalText(params, 'directory', 4096)
+  if (directory && !isAbsolute(directory)) throw new Error('Expected an absolute directory')
+  const { origin, password } = await ownServer()
+  const hasBody = params.body !== undefined && method !== 'GET'
+  const response = await fetch(origin + path + apiQuery(params), {
+    method: method as string,
+    headers: {
+      Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
+      ...(directory ? { 'x-opencode-directory': directory } : {}),
+      ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(hasBody ? { body: JSON.stringify(params.body) } : {}),
+    redirect: 'error',
+    signal: AbortSignal.timeout(110_000),
+  })
+  const mime = (response.headers.get('content-type') ?? '').split(';')[0].trim()
+  if (mime === 'text/event-stream') {
+    await response.body?.cancel()
+    throw new Error('This API needs a live connection')
+  }
+  const bytes = Buffer.from(await response.arrayBuffer())
+  const truncated = bytes.length > MAX_API_RESPONSE
+  const body = truncated ? bytes.subarray(0, MAX_API_RESPONSE) : bytes
+  const base = {
+    status: response.status,
+    ...(mime ? { mime } : {}),
+    ...(truncated ? { truncated } : {}),
+  }
+  if (!body.length) return base
+  if (mime === 'application/json' && !truncated) {
+    try {
+      return { ...base, data: JSON.parse(body.toString('utf8')) }
+    } catch {
+      // fall through to text
+    }
+  }
+  if (
+    /^(text\/|application\/(json|xml|javascript))/.test(mime) ||
+    (!mime && !body.subarray(0, 8192).includes(0))
+  )
+    return { ...base, text: body.toString('utf8') }
+  return { ...base, base64: body.toString('base64') }
+}
+
 const handlers: Record<string, Handler> = {
+  async 'api.request'(_ctx, params) {
+    return apiRequest(params)
+  },
+
+  async 'api.spec'() {
+    const { origin, password } = await ownServer()
+    const response = await fetch(`${origin}/openapi.json`, {
+      headers: { Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!response.ok) throw new Error(`Local OpenCode request failed (${response.status})`)
+    return response.json()
+  },
   async 'projects.list'(ctx) {
     const projects = await localGet<Array<{ id: string; canonical: string; name?: string }>>(
       '/api/project',
@@ -765,7 +968,7 @@ const handlers: Record<string, Handler> = {
       throw new Error('Invalid delivery')
     }
     const text = requiredText(params, 'text', 64 * 1024)
-    const attached = attachments(params)
+    const attached = attachments(params, text)
     const hasMentions =
       attached.length > 0 || ['files', 'agents', 'skills'].some((key) => params[key] !== undefined)
     if (!hasMentions) {
@@ -802,6 +1005,126 @@ const handlers: Record<string, Handler> = {
       ...(delivery ? { delivery } : {}),
     } as Parameters<Context['session']['prompt']>[0])
     return { id: admission.id }
+  },
+
+  async 'jobs.list'(ctx, params) {
+    // Background work of this session and its subagents: shells, subagents, media.
+    const query = new URLSearchParams({ sessionID: sessionID(params), descendants: 'true' })
+    const directory = await sessionDirectory(ctx, params)
+    const page = await localRequest<{ data: Record<string, unknown>[] }>(
+      'GET',
+      `/api/experimental/job?${query}`,
+      { directory },
+    )
+    return (page?.data ?? []).slice(0, 100).map((job) => {
+      const pick = (key: string) =>
+        typeof job[key] === 'string' ? (job[key] as string) : undefined
+      const time = (job.time ?? {}) as { started?: number; completed?: number }
+      return {
+        id: pick('id'),
+        kind: pick('kind'),
+        status: pick('status'),
+        sessionID: pick('sessionID'),
+        title: truncate(pick('title') ?? pick('description') ?? pick('command') ?? '', 300),
+        ...(pick('childSessionID') ? { childSessionID: pick('childSessionID') } : {}),
+        ...(pick('agent') ? { agent: pick('agent') } : {}),
+        ...(pick('shellID') ? { shellID: pick('shellID') } : {}),
+        ...(pick('command') ? { command: truncate(pick('command')!, 2000) } : {}),
+        started: typeof time.started === 'number' ? time.started : undefined,
+        completed: typeof time.completed === 'number' ? time.completed : undefined,
+      }
+    })
+  },
+
+  async 'jobs.cancel'(ctx, params) {
+    const id = requiredText(params, 'jobID', ID_LENGTH)
+    const directory = await sessionDirectory(ctx, params)
+    await localRequest('POST', `/api/experimental/job/${encodeURIComponent(id)}/cancel`, {
+      directory,
+      body: {},
+    })
+    return {}
+  },
+
+  async 'sessions.children'(ctx, params) {
+    const query = new URLSearchParams({ parentID: sessionID(params), limit: '50', order: 'desc' })
+    const page = await localRequest<{ data: SessionInfo[] }>('GET', `/api/session?${query}`)
+    return (page?.data ?? []).map((session) => summarizeSession(session))
+  },
+
+  async 'sessions.background'(_ctx, params) {
+    await localRequest('POST', sessionPath(params, '/background'))
+    return {}
+  },
+
+  async 'shell.output'(ctx, params) {
+    const id = requiredText(params, 'shellID', ID_LENGTH)
+    const directory = await sessionDirectory(ctx, params)
+    const path = `/api/shell/${encodeURIComponent(id)}`
+    const location = new URLSearchParams({ 'location[directory]': directory })
+    const info = await localRequest<{ data: { status: string; exit?: number } }>(
+      'GET',
+      `${path}?${location}`,
+      { directory },
+    )
+    const query = new URLSearchParams(location)
+    query.set('limit', '65536')
+    const read = (cursor?: number) => {
+      if (cursor !== undefined) query.set('cursor', String(cursor))
+      return localRequest<{ data: { output: string; size: number } }>(
+        'GET',
+        `${path}/output?${query}`,
+        { directory },
+      )
+    }
+    let page = await read()
+    const clipped = (page?.data.size ?? 0) > 65_536
+    if (clipped && page) page = await read(page.data.size - 65_536)
+    return { ...info?.data, output: page?.data.output ?? '', clipped }
+  },
+
+  async 'goal.get'(ctx, params) {
+    // A goal is a durable instruction entry on the session (OpenCode applies it each step).
+    const directory = await sessionDirectory(ctx, params)
+    const page = await localRequest<{ data: { key?: string; value?: unknown }[] }>(
+      'GET',
+      `/api/experimental/session/${encodeURIComponent(sessionID(params))}/instructions/entries`,
+      { directory },
+    )
+    const entry = (page?.data ?? []).find((item) => item.key === GOAL_KEY)
+    const value = entry?.value as { text?: unknown; done?: unknown } | string | undefined
+    if (!value) return { goal: null }
+    if (typeof value === 'string') return { goal: { text: truncate(value, 4000), done: false } }
+    return {
+      goal: {
+        text: typeof value.text === 'string' ? truncate(value.text, 4000) : '',
+        done: value.done === true,
+      },
+    }
+  },
+
+  async 'goal.set'(ctx, params) {
+    const directory = await sessionDirectory(ctx, params)
+    const path = `/api/experimental/session/${encodeURIComponent(sessionID(params))}/instructions/entries/${GOAL_KEY}`
+    const text = optionalText(params, 'text', 4000)
+    if (!text) {
+      await localRequest('DELETE', path, { directory })
+      return { goal: null }
+    }
+    const done = params.done === true
+    await localRequest('PUT', path, {
+      directory,
+      body: {
+        value: {
+          text,
+          done,
+          instruction: done
+            ? `The session goal "${text}" is complete. Do not keep working toward it unless asked.`
+            : `Session goal: ${text}\nKeep working toward this goal until it is met. When it is met, say so clearly.`,
+        },
+      },
+    })
+    return { goal: { text, done } }
   },
 
   async 'sessions.diff'(_ctx, params) {

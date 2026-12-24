@@ -1,4 +1,4 @@
-﻿# osbplugin
+# osbplugin
 
 OpenCode V2 plugin that connects an OpenCode location to
 [OSB Manager](https://github.com/dtvnpoc/osbmanager) through an outbound,
@@ -15,13 +15,13 @@ The standalone installer requires Node.js 20 or newer and has no npm dependencie
 After npm publication:
 
 ```sh
-npx setup-osb@0.2.8 --host https://manager.example.com --sync
+npx @thedtvn/osb-setup@0.2.100 --host https://manager.example.com --sync
 ```
 
 For GitHub installation without the npm registry:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.8/setup-osb-0.2.8.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.100/thedtvn-osb-setup-0.2.100.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 The existing `npx github:dtvnpoc/osbplugin install --host ... --sync` command also works. For a direct script download (no npm dependency install):
@@ -40,7 +40,7 @@ of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 {
   "plugins": [
     {
-      "package": "github:dtvnpoc/osbplugin#v0.2.8",
+      "package": "github:dtvnpoc/osbplugin#v0.2.100",
       "options": {
         "host": "https://manager.example.com",
         "sync": true,

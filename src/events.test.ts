@@ -134,8 +134,26 @@ test('fs RPCs stay inside the session folder; attachments are bounded', async (t
     linked = false
   }
   const seen: string[] = []
+  const apiCalls: string[] = []
+  const apiBodies: string[] = []
   const server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`)
+    if (req.url?.startsWith('/api/worktree') || req.url === '/openapi.json') {
+      apiCalls.push(`${req.method} ${req.url} ${req.headers['x-opencode-directory'] ?? ''}`)
+      if (req.method === 'DELETE') {
+        let body = ''
+        req.on('data', (chunk) => {
+          body += String(chunk)
+        })
+        req.on('end', () => {
+          apiBodies.push(body)
+          res.writeHead(204).end()
+        })
+        return
+      }
+      res.setHeader('content-type', 'application/json')
+      return res.end(JSON.stringify({ data: [{ directory: '/w' }] }))
+    }
     if (req.url?.startsWith('/api/fs/list'))
       return res.end(JSON.stringify({ data: [{ path: 'src/a.txt', type: 'file' }] }))
     if (req.url?.includes('from=large')) {
@@ -237,6 +255,65 @@ test('fs RPCs stay inside the session folder; attachments are bounded', async (t
       /1.4 MiB/,
     )
     assert(!seen.some((s) => s.includes('secret')))
+
+    // Generic API passthrough: JSON in and out, location header, blocked paths.
+    const api = (await call('api.request', {
+      method: 'GET',
+      path: '/api/worktree',
+      query: { limit: 5 },
+      directory: project,
+    })) as any
+    assert.equal(api.status, 200)
+    assert.deepEqual(api.data, { data: [{ directory: '/w' }] })
+    assert.equal(apiCalls[0], `GET /api/worktree?limit=5 ${project}`)
+    const remove = { projectID: 'p', directory: '/w', force: false }
+    assert.deepEqual(
+      await call('api.request', {
+        method: 'DELETE',
+        path: '/api/worktree',
+        body: remove,
+      }),
+      { status: 204 },
+    )
+    assert.deepEqual(JSON.parse(apiBodies[0]), remove)
+    for (const path of [
+      '/api/pair',
+      '/auth/connect/x',
+      '/api/debug/heap-dump',
+      '/api/event',
+      '/api/pty/p/connect',
+      '/api/rpc/osbplugin/authorize',
+      '/api/../x',
+      '/api/session/%2e%2e/info',
+      '/api/%70air',
+      '/x',
+    ])
+      await assert.rejects(
+        call('api.request', { method: 'GET', path }),
+        /not available|live connection|Invalid API path/,
+        path,
+      )
+    await assert.rejects(
+      call('api.request', { method: 'TRACE', path: '/api/info' }),
+      /Invalid method/,
+    )
+    assert.deepEqual(await call('api.spec', {}), { data: [{ directory: '/w' }] })
+
+    // Pasted attachments carry their inline @name token.
+    await call('sessions.prompt', {
+      sessionID: 's1',
+      text: 'see @image-1.png now',
+      attachments: [{ name: 'image-1.png', mime: 'image/png', data, start: 4, end: 16 }],
+    })
+    assert.deepEqual(prompts.at(-1).files[0].mention, { start: 4, end: 16, text: '@image-1.png' })
+    await assert.rejects(
+      call('sessions.prompt', {
+        sessionID: 's1',
+        text: 'no token',
+        attachments: [{ name: 'a.png', mime: 'image/png', data, start: 0, end: 3 }],
+      }),
+      /Invalid attachment mention/,
+    )
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME
     else process.env.XDG_STATE_HOME = previous
