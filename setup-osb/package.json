@@ -1,6 +1,6 @@
 {
   "name": "@thedtvn/osb-setup",
-  "version": "0.2.107",
+  "version": "0.2.108",
   "description": "Standalone installer for the OSB Manager OpenCode plugin",
   "type": "module",
   "bin": {

@@ -19,8 +19,43 @@ type SessionMessage = Awaited<ReturnType<Context['session']['context']>>[number]
 const MAX_MESSAGES = 200
 const MAX_TEXT = 32 * 1024
 const MAX_TOOL_OUTPUT = 4 * 1024
-const GOAL_KEY = 'osb-goal'
 const ID_LENGTH = 256
+/** Images the manager can preview from a user message. */
+const MAX_ATTACHMENT_BYTES = 1024 * 1024
+const PREVIEW_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+
+export type RemoteGoal = {
+  objective: string
+  status: 'active' | 'paused' | 'complete'
+  reason?: string
+  rounds: number
+  maxRounds: number
+  updatedAt: number
+}
+
+async function readGoal(ctx: Context, params: Params): Promise<RemoteGoal | null> {
+  const directory = await sessionDirectory(ctx, params)
+  const reply = await localRequest<{ output?: unknown }>('POST', '/api/rpc/opencode.goal/get', {
+    directory,
+    body: { input: { sessionID: sessionID(params) } },
+  })
+  const goal = reply?.output as Partial<Record<keyof RemoteGoal, unknown>> | null | undefined
+  if (!goal || typeof goal !== 'object' || typeof goal.objective !== 'string') return null
+  const status = goal.status
+  if (status !== 'active' && status !== 'paused' && status !== 'complete') return null
+  const count = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0
+  return {
+    objective: truncate(goal.objective, 4000),
+    status,
+    ...(typeof goal.reason === 'string' && goal.reason
+      ? { reason: truncate(goal.reason, 2000) }
+      : {}),
+    rounds: count(goal.rounds),
+    maxRounds: count(goal.maxRounds),
+    updatedAt: count(goal.updatedAt),
+  }
+}
 
 const TITLE_PROMPT =
   'Write a short title (at most 6 words) for this conversation. ' +
@@ -80,6 +115,8 @@ export type RemoteMessage = {
   model?: string
   error?: string
   pending?: boolean
+  /** User attachments, in order; fetch one with `sessions.attachment`. */
+  files?: { name: string; mime: string }[]
 }
 
 export type RemotePermission = {
@@ -325,11 +362,17 @@ function projectMessage(message: SessionMessage): RemoteMessage | null {
 
   switch (message.type) {
     case 'user': {
-      const files = (message.files ?? []).map((file) => `[file: ${file.name ?? file.mime}]`)
+      const attached = (message.files ?? []).map((file) => ({
+        name: truncate(file.name ?? file.mime, 256),
+        mime: file.mime.slice(0, 128),
+      }))
+      // Older managers only read the text, so the file lines stay in it.
+      const lines = attached.map((file) => `[file: ${file.name}]`)
       return {
         ...base,
         role: 'user',
-        text: truncate([message.text, ...files].filter(Boolean).join('\n'), MAX_TEXT),
+        text: truncate([message.text, ...lines].filter(Boolean).join('\n'), MAX_TEXT),
+        ...(attached.length ? { files: attached.slice(0, 20) } : {}),
       }
     }
 
@@ -967,6 +1010,32 @@ const handlers: Record<string, Handler> = {
       .slice(-MAX_MESSAGES)
   },
 
+  // One image a user attached, for the manager's thumbnails. Only inline,
+  // previewable images of a bounded size; never files referenced by path.
+  async 'sessions.attachment'(ctx, params) {
+    const messageID = requiredText(params, 'messageID', ID_LENGTH)
+    const index = params.index
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= 20) {
+      throw new Error('Invalid index')
+    }
+    const messages = await ctx.session.context({ sessionID: sessionID(params) })
+    const message = messages.find((item) => item.id === messageID)
+    if (!message || message.type !== 'user') throw new Error('Message not found')
+    const file = message.files?.[index]
+    if (!file) throw new Error('Attachment not found')
+    if (!PREVIEW_MIMES.has(file.mime) || file.source?.type !== 'inline') {
+      throw new Error('This attachment has no preview')
+    }
+    const data = file.data.replace(/^data:[^,]*,/, '')
+    if (
+      data.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(data)
+    ) {
+      throw new Error('This attachment is too large to preview')
+    }
+    return { mime: file.mime, base64: data }
+  },
+
   async 'sessions.prompt'(ctx, params) {
     const delivery = params.delivery
     if (delivery !== undefined && delivery !== 'steer' && delivery !== 'queue') {
@@ -1088,48 +1157,33 @@ const handlers: Record<string, Handler> = {
     return { ...info?.data, output: page?.data.output ?? '', clipped }
   },
 
+  // OpenCode's own /goal (the built-in opencode.goal plugin): the same goal
+  // the TUI and Desktop show, kept going by OpenCode's reviewer.
   async 'goal.get'(ctx, params) {
-    // A goal is a durable instruction entry on the session (OpenCode applies it each step).
-    const directory = await sessionDirectory(ctx, params)
-    const page = await localRequest<{ data: { key?: string; value?: unknown }[] }>(
-      'GET',
-      `/api/experimental/session/${encodeURIComponent(sessionID(params))}/instructions/entries`,
-      { directory },
-    )
-    const entry = (page?.data ?? []).find((item) => item.key === GOAL_KEY)
-    const value = entry?.value as { text?: unknown; done?: unknown } | string | undefined
-    if (!value) return { goal: null }
-    if (typeof value === 'string') return { goal: { text: truncate(value, 4000), done: false } }
-    return {
-      goal: {
-        text: typeof value.text === 'string' ? truncate(value.text, 4000) : '',
-        done: value.done === true,
-      },
-    }
+    return { goal: await readGoal(ctx, params) }
   },
 
   async 'goal.set'(ctx, params) {
-    const directory = await sessionDirectory(ctx, params)
-    const path = `/api/experimental/session/${encodeURIComponent(sessionID(params))}/instructions/entries/${GOAL_KEY}`
-    const text = optionalText(params, 'text', 4000)
-    if (!text) {
-      await localRequest('DELETE', path, { directory })
-      return { goal: null }
+    const id = sessionID(params)
+    const action = params.action
+    let text: string
+    if (action === 'set') text = requiredText(params, 'objective', 4000)
+    else if (action === 'pause' || action === 'resume' || action === 'clear') text = action
+    else throw new Error('Invalid action')
+    if (action !== 'set') {
+      // OpenCode's reviewer may have changed the goal since the viewer last
+      // looked; an action that is already done is not an error.
+      const current = await readGoal(ctx, params)
+      const done =
+        !current ||
+        (action === 'pause' && current.status !== 'active') ||
+        (action === 'resume' && current.status !== 'paused')
+      if (done) return { goal: current }
     }
-    const done = params.done === true
-    await localRequest('PUT', path, {
-      directory,
-      body: {
-        value: {
-          text,
-          done,
-          instruction: done
-            ? `The session goal "${text}" is complete. Do not keep working toward it unless asked.`
-            : `Session goal: ${text}\nKeep working toward this goal until it is met. When it is met, say so clearly.`,
-        },
-      },
-    })
-    return { goal: { text, done } }
+    // Changes go through the command, so OpenCode posts the kickoff,
+    // resume and clear notes exactly as when the user types /goal.
+    await ctx.session.command({ sessionID: id, name: 'goal', text })
+    return { goal: await readGoal(ctx, params) }
   },
 
   async 'sessions.diff'(_ctx, params) {
