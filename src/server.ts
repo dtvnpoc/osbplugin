@@ -12,6 +12,7 @@ import {
   saveEnrollment,
   type Enrollment,
 } from './enrollment.js'
+import { attachPty } from './pty.js'
 import { callOpenCode, localGet, sessionLocation } from './opencode-api.js'
 import { EventsSocket, StatusFeed, STATUS_TYPES, followLocal, loadSnapshot } from './events.js'
 import { ManagerConnection, type AuthorizationPrompt, type ConnectionStatus } from './rpc.js'
@@ -25,7 +26,7 @@ import {
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-export const PLUGIN_VERSION = '0.2.100'
+export const PLUGIN_VERSION = '0.2.101'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 const MAX_RECONNECT_MS = 60_000
@@ -251,6 +252,13 @@ export default Plugin.define({
           const sessions = frame.sessions.filter((s): s is string => typeof s === 'string')
           const ticket = typeof frame.ticket === 'string' ? frame.ticket : undefined
           void live?.events.watch(sessions, ticket).catch(() => undefined)
+        } else if (frame.type === 'pty.open' && live) {
+          attachPty(
+            websocketUrl(enrollment.host, '/ws/client/pty'),
+            enrollment.token,
+            frame,
+            live.abort.signal,
+          )
         } else if (frame.type === 'settings') {
           void handleSettings(frame as unknown as ManagedSnapshot, enrollment, current, syncAuth)
         } else if (
