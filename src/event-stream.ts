@@ -3,21 +3,24 @@ import { ownServer } from './sync-auth.js'
 
 const MAX_EVENT = 96 * 1024
 
-/** Opens only the durable log endpoint, not a user-supplied upstream path. */
-export function attachSessionLog(
+/** Attach an allowlisted SSE source on this plugin's own server. */
+export function attachEventStream(
   url: string,
   bearer: string,
   frame: Record<string, unknown>,
   signal: AbortSignal,
 ) {
   const { ticket, sessionID, after } = frame
+  const raw = frame.type === 'raw-events.open'
   if (
     signal.aborted ||
     typeof ticket !== 'string' ||
     !/^[a-f\d]{64}$/i.test(ticket) ||
-    typeof sessionID !== 'string' ||
-    !/^ses[\w-]{1,200}$/.test(sessionID) ||
-    (after != null && (typeof after !== 'number' || !Number.isSafeInteger(after) || after < 0))
+    (!raw &&
+      (typeof sessionID !== 'string' ||
+        !/^ses[\w-]{1,200}$/.test(sessionID) ||
+        (after != null &&
+          (typeof after !== 'number' || !Number.isSafeInteger(after) || after < 0))))
   )
     return
   const ws = new WebSocket(url, {
@@ -34,16 +37,26 @@ export function attachSessionLog(
     signal.removeEventListener('abort', abort)
   })
   ws.once('open', () => {
-    void follow(sessionID, typeof after === 'number' ? after : undefined).catch(() => {
+    void follow(
+      typeof sessionID === 'string' ? sessionID : '',
+      typeof after === 'number' ? after : undefined,
+    ).catch(() => {
       if (controller.signal.aborted || ws.readyState !== WebSocket.OPEN) return
-      ws.send(JSON.stringify({ type: 'error', message: 'Session log connection interrupted' }))
+      ws.send(
+        JSON.stringify({
+          type: 'error',
+          message: raw
+            ? 'Event feed interrupted; events may have been missed'
+            : 'Session log connection interrupted',
+        }),
+      )
       ws.close(1012)
     })
   })
 
   async function send(value: unknown) {
     const encoded = JSON.stringify(value)
-    if (ws.readyState !== WebSocket.OPEN) throw new Error('Log detached')
+    if (ws.readyState !== WebSocket.OPEN) throw new Error('Stream detached')
     await new Promise<void>((resolve, reject) =>
       ws.send(encoded, (err) => (err ? reject(err) : resolve())),
     )
@@ -53,25 +66,26 @@ export function attachSessionLog(
     const { origin, password } = await ownServer()
     const query = new URLSearchParams({ follow: 'true' })
     if (after !== undefined) query.set('after', String(after))
+    const path = raw
+      ? '/api/event'
+      : `/api/experimental/session/${encodeURIComponent(id)}/log?${query}`
     const timeout = setTimeout(() => ws.terminate(), 10_000)
-    const res = await fetch(
-      `${origin}/api/experimental/session/${encodeURIComponent(id)}/log?${query}`,
-      {
-        headers: {
-          Accept: 'text/event-stream',
-          Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
-        },
-        redirect: 'error',
-        signal: controller.signal,
+    const res = await fetch(`${origin}${path}`, {
+      headers: {
+        Accept: 'text/event-stream',
+        Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
       },
-    ).finally(() => clearTimeout(timeout))
-    if (res.status === 404) {
+      redirect: 'error',
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timeout))
+    if (!raw && res.status === 404) {
       await send({ type: 'error', message: 'Session not found on this client' })
       ws.close(1008)
       return
     }
     if (!res.ok || !res.body || !res.headers.get('content-type')?.startsWith('text/event-stream'))
-      throw new Error('Session log unavailable')
+      throw new Error('OpenCode event stream unavailable')
+    if (raw) await send({ type: 'ready' })
     const decoder = new TextDecoder()
     let buffer = ''
     let data = ''
@@ -95,21 +109,21 @@ export function attachSessionLog(
           if (oversized)
             await send({
               type: 'event',
-              name: name || 'log.oversized',
+              name: name || 'relay.oversized',
               data: { omitted: 'Event exceeds the relay size limit' },
             })
           else if (data) {
             let entry = JSON.parse(data)
             if (typeof entry === 'string') entry = JSON.parse(entry)
             if (entry && typeof entry.type === 'string') {
-              const seq = entry.durable?.seq ?? entry.seq
+              const seq = raw ? undefined : (entry.durable?.seq ?? entry.seq)
               const event = { type: 'event', name: entry.type, seq, data: entry }
               await send(
                 Buffer.byteLength(JSON.stringify(event)) <= MAX_EVENT
                   ? event
                   : { ...event, data: { omitted: 'Event exceeds the relay size limit' } },
               )
-              if (entry.type === 'log.synced') await send({ type: 'ready' })
+              if (!raw && entry.type === 'log.synced') await send({ type: 'ready' })
             }
           }
           name = ''
@@ -123,6 +137,6 @@ export function attachSessionLog(
         data = ''
       }
     }
-    throw new Error('Session log ended')
+    throw new Error('OpenCode event stream ended')
   }
 }
