@@ -69,9 +69,17 @@ jobs:
           fi
       - name: Publish
         if: steps.version.outputs.publish == 'true'
-        run: npm publish ./setup-osb --access public --provenance
+        # npm logs why a trusted-publishing token exchange failed only at
+        # verbose level. A token is passed only when the secret exists, so
+        # OIDC is not shadowed by an empty one.
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ -n "$NPM_TOKEN" ]; then export NODE_AUTH_TOKEN="$NPM_TOKEN"; else unset NODE_AUTH_TOKEN; fi
+          npm publish ./setup-osb --access public --provenance --loglevel verbose 2>&1 \
+            | sed -E 's/(authorization|_authToken)[^ ]*.*/\1 [redacted]/I'
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Confirm the release
         if: steps.version.outputs.publish == 'true'
         env:
