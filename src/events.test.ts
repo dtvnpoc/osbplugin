@@ -138,6 +138,9 @@ test('fs RPCs stay inside the session folder; attachments are bounded', async (t
   const apiBodies: string[] = []
   const server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`)
+    if (req.url === '/api/experimental/mcp/test/connect' && req.method === 'POST') {
+      return res.writeHead(204).end()
+    }
     if (req.url?.startsWith('/api/worktree') || req.url === '/openapi.json') {
       apiCalls.push(`${req.method} ${req.url} ${req.headers['x-opencode-directory'] ?? ''}`)
       if (req.method === 'DELETE') {
@@ -276,6 +279,13 @@ test('fs RPCs stay inside the session folder; attachments are bounded', async (t
       { status: 204 },
     )
     assert.deepEqual(JSON.parse(apiBodies[0]), remove)
+    assert.deepEqual(
+      await call('api.request', {
+        method: 'POST',
+        path: '/api/experimental/mcp/test/connect',
+      }),
+      { status: 204 },
+    )
     for (const path of [
       '/api/pair',
       '/auth/connect/x',

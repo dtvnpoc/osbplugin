@@ -12,6 +12,7 @@ import {
   saveEnrollment,
   type Enrollment,
 } from './enrollment.js'
+import { attachSessionLog } from './session-log.js'
 import { attachPty } from './pty.js'
 import { callOpenCode, localGet, sessionLocation } from './opencode-api.js'
 import { EventsSocket, StatusFeed, STATUS_TYPES, followLocal, loadSnapshot } from './events.js'
@@ -26,7 +27,7 @@ import {
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-export const PLUGIN_VERSION = '0.2.101'
+export const PLUGIN_VERSION = '0.2.102'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 const MAX_RECONNECT_MS = 60_000
@@ -255,6 +256,13 @@ export default Plugin.define({
         } else if (frame.type === 'pty.open' && live) {
           attachPty(
             websocketUrl(enrollment.host, '/ws/client/pty'),
+            enrollment.token,
+            frame,
+            live.abort.signal,
+          )
+        } else if (frame.type === 'session-log.open' && live) {
+          attachSessionLog(
+            websocketUrl(enrollment.host, '/ws/client/session-log'),
             enrollment.token,
             frame,
             live.abort.signal,

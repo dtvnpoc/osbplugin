@@ -773,7 +773,7 @@ const BLOCKED_API = [
 ]
 const STREAMING_API = [
   /^\/api\/event$/,
-  /\/connect$/,
+  /^\/api\/(?:experimental\/persistent-pty|pty)\/[^/]+\/connect$/,
   /^\/api\/experimental\/session\/[^/]+\/log$/,
   /^\/api\/experimental\/browser\/tunnel$/,
 ]
