@@ -31,7 +31,7 @@ import {
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-export const PLUGIN_VERSION = '0.2.109'
+export const PLUGIN_VERSION = '0.2.110'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
 /**

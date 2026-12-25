@@ -1,6 +1,7 @@
 import type { Plugin } from '@opencode/plugin'
-import { mkdir, open, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { access, mkdir, open, readdir, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ownServer } from './sync-auth.js'
 import { locateGuiManifest, readGuiBundle, type PluginSource } from './plugin-gui.js'
@@ -651,6 +652,32 @@ function mentions<T>(
   })
 }
 
+const MAX_DIR_ENTRIES = 1000
+const WINDOWS_SYSTEM_DIRS = new Set(['$recycle.bin', 'system volume information'])
+
+/** An absolute folder path on this computer, for `fs.dirs` and `fs.mkdir`. */
+function absoluteDirectory(params: Params): string {
+  const path = requiredText(params, 'path', 4096)
+  if (!isAbsolute(path) || /[\x00-\x1f\x7f]/.test(path))
+    throw new Error('Expected an absolute directory on this computer')
+  return path
+}
+
+/** Drive roots on Windows (only those that exist), `/` elsewhere. */
+async function fileSystemRoots(): Promise<string[]> {
+  if (process.platform !== 'win32') return ['/']
+  const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((letter) => `${letter}:\\`)
+  const found = await Promise.allSettled(
+    letters.map((root) =>
+      Promise.race([
+        access(root).then(() => root),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('slow')), 1500)),
+      ]),
+    ),
+  )
+  return found.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []))
+}
+
 /** A path relative to the session folder; refuses absolute paths and `..`. */
 function relativePath(params: Params, key: string, required: boolean): string {
   const value = required ? requiredText(params, key, 4096) : (optionalText(params, key, 4096) ?? '')
@@ -972,6 +999,49 @@ const handlers: Record<string, Handler> = {
       directory: info.project.canonical,
       name: projectName(info.project.canonical),
     }
+  },
+
+  // Folder browser for "Open project": directories only, anywhere on this computer.
+  async 'fs.dirs'(_ctx, params) {
+    const path =
+      params.path === undefined || params.path === null ? homedir() : absoluteDirectory(params)
+    const directory = resolve(path)
+    if (!(await stat(directory)).isDirectory()) throw new Error('Expected a directory')
+    const parent = dirname(directory)
+    const entries: { name: string; path: string; hidden: boolean }[] = []
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (process.platform === 'win32' && WINDOWS_SYSTEM_DIRS.has(entry.name.toLowerCase()))
+        continue
+      const full = join(directory, entry.name)
+      let isDir = entry.isDirectory()
+      if (!isDir && entry.isSymbolicLink())
+        isDir = await stat(full).then(
+          (info) => info.isDirectory(),
+          () => false,
+        )
+      if (isDir) entries.push({ name: entry.name, path: full, hidden: entry.name.startsWith('.') })
+    }
+    entries.sort(
+      (a, b) =>
+        Number(a.hidden) - Number(b.hidden) ||
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+    )
+    return {
+      path: directory,
+      parent: parent === directory ? null : parent,
+      home: homedir(),
+      separator: sep,
+      roots: await fileSystemRoots(),
+      entries: entries.slice(0, MAX_DIR_ENTRIES),
+      ...(entries.length > MAX_DIR_ENTRIES ? { truncated: true } : {}),
+    }
+  },
+
+  async 'fs.mkdir'(_ctx, params) {
+    const directory = resolve(absoluteDirectory(params))
+    await mkdir(directory, { recursive: true })
+    if (!(await stat(directory)).isDirectory()) throw new Error('Expected a directory')
+    return { path: directory }
   },
 
   async 'sessions.list'(ctx) {
