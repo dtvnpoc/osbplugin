@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -11,6 +11,7 @@ export type Enrollment = {
 }
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+const TOKEN = /^[a-f0-9]{64}$/
 
 export function normalizeHost(value: string): string {
   const url = new URL(value)
@@ -40,7 +41,29 @@ export function enrollmentDirectory(): string {
   return process.env.OSB_ENROLLMENT_DIR ?? join(homedir(), '.osbplugin')
 }
 
-function enrollmentFile(host: string, location: string): string {
+/** Where OpenCode keeps its sessions. Every OpenCode process using it is one computer. */
+export function dataDirectory(): string {
+  return resolve(process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share'), 'opencode')
+}
+
+/** The folder reported to the manager for this computer. */
+export function computerLocation(): string {
+  return normalizeLocation(process.env.OSB_WORKSPACE || homedir())
+}
+
+/** Names this computer's enrollment and connection lock for one manager. */
+export function computerKey(host: string): string {
+  return createHash('sha256')
+    .update(`${normalizeHost(host)}\n${dataDirectory()}`)
+    .digest('hex')
+}
+
+function computerFile(host: string): string {
+  return join(enrollmentDirectory(), `computer-${computerKey(host)}.json`)
+}
+
+/** Plugin 0.2.110 and older enrolled every OpenCode location separately. */
+function legacyFile(host: string, location: string): string {
   const key = createHash('sha256')
     .update(`${normalizeHost(host)}\n${normalizeLocation(location)}`)
     .digest('hex')
@@ -48,58 +71,59 @@ function enrollmentFile(host: string, location: string): string {
   return join(enrollmentDirectory(), `${key}.json`)
 }
 
-export function environmentEnrollment(location: string): Enrollment | null {
+export function environmentEnrollment(): Enrollment | null {
   const host = process.env.OSB_MANAGER_URL
   const token = process.env.OSB_CLIENT_TOKEN
-  const workspace = process.env.OSB_WORKSPACE
 
   if (!host || !token) {
     return null
   }
 
-  if (workspace && normalizeLocation(workspace) !== normalizeLocation(location)) {
-    return null
-  }
-
   return {
     host: normalizeHost(host),
-    location: normalizeLocation(location),
+    location: computerLocation(),
     clientId: 'sandbox',
     token,
   }
 }
 
-export async function loadEnrollment(host: string, location: string): Promise<Enrollment | null> {
+function parse(raw: string, host: string): Enrollment | null {
+  const value = JSON.parse(raw) as Partial<Enrollment>
+  if (
+    value.host !== normalizeHost(host) ||
+    typeof value.location !== 'string' ||
+    typeof value.clientId !== 'string' ||
+    typeof value.token !== 'string' ||
+    !TOKEN.test(value.token)
+  ) {
+    return null
+  }
+  return {
+    host: value.host,
+    location: value.location,
+    clientId: value.clientId,
+    token: value.token,
+  }
+}
+
+async function readEnrollment(file: string, host: string): Promise<Enrollment | null> {
   try {
-    const raw = await readFile(enrollmentFile(host, location), 'utf8')
-    const value = JSON.parse(raw) as Partial<Enrollment>
-
-    if (
-      value.host !== normalizeHost(host) ||
-      value.location !== normalizeLocation(location) ||
-      typeof value.clientId !== 'string' ||
-      typeof value.token !== 'string' ||
-      !/^[a-f0-9]{64}$/.test(value.token)
-    ) {
-      return null
-    }
-
-    return value as Enrollment
+    return parse(await readFile(file, 'utf8'), host)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof SyntaxError) {
       return null
     }
     throw error
   }
 }
 
-export async function saveEnrollment(enrollment: Enrollment): Promise<void> {
+async function writeEnrollment(file: string, enrollment: Enrollment): Promise<void> {
   const value: Enrollment = {
-    ...enrollment,
     host: normalizeHost(enrollment.host),
     location: normalizeLocation(enrollment.location),
+    clientId: enrollment.clientId,
+    token: enrollment.token,
   }
-  const file = enrollmentFile(value.host, value.location)
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
 
   await mkdir(dirname(file), { recursive: true, mode: 0o700 })
@@ -108,6 +132,81 @@ export async function saveEnrollment(enrollment: Enrollment): Promise<void> {
   await chmod(file, 0o600).catch(() => undefined)
 }
 
-export async function deleteEnrollment(host: string, location: string): Promise<void> {
-  await rm(enrollmentFile(host, location), { force: true })
+function migratedFile(host: string): string {
+  return join(enrollmentDirectory(), `computer-${computerKey(host)}.migrated`)
+}
+
+/**
+ * Whether per-location enrollments were already adopted or replaced. After
+ * that they are never used again, so a revoked computer does not silently
+ * reconnect with an old location's token.
+ */
+export async function migrated(host: string): Promise<boolean> {
+  return stat(migratedFile(host)).then(
+    () => true,
+    () => false,
+  )
+}
+
+export async function markMigrated(host: string): Promise<void> {
+  await mkdir(enrollmentDirectory(), { recursive: true, mode: 0o700 })
+  await writeFile(migratedFile(host), '', { mode: 0o600 })
+}
+
+export function loadComputerEnrollment(host: string): Promise<Enrollment | null> {
+  return readEnrollment(computerFile(host), host)
+}
+
+export function saveComputerEnrollment(enrollment: Enrollment): Promise<void> {
+  return writeEnrollment(computerFile(enrollment.host), enrollment)
+}
+
+/** Forgets a revoked token, unless another process already saved a newer one. */
+export async function forgetComputerEnrollment(host: string, token: string): Promise<void> {
+  const saved = await loadComputerEnrollment(host).catch(() => null)
+  if (saved?.token === token) await rm(computerFile(host), { force: true })
+}
+
+export type LegacyEnrollment = Enrollment & { file: string; modified: number }
+
+/** Per-location enrollments for this manager left by plugin 0.2.110 and older. */
+export async function legacyEnrollments(host: string): Promise<LegacyEnrollment[]> {
+  const dir = enrollmentDirectory()
+  let names: string[]
+  try {
+    names = await readdir(dir)
+  } catch {
+    return []
+  }
+  const found: LegacyEnrollment[] = []
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
+    const file = join(dir, name)
+    try {
+      const enrollment = await readEnrollment(file, host)
+      // Only files at the name their own host and location give.
+      if (!enrollment || legacyFile(host, enrollment.location) !== file) continue
+      found.push({ ...enrollment, file, modified: (await stat(file)).mtimeMs })
+    } catch {
+      // Unreadable files are left alone.
+    }
+  }
+  return found
+}
+
+/**
+ * The legacy enrollment to keep as the computer's: the one for the home
+ * folder, which is the location newer plugins report, else the newest.
+ */
+export function pickLegacy(found: LegacyEnrollment[]): LegacyEnrollment | null {
+  const home = computerLocation()
+  return (
+    found.find((e) => normalizeLocation(e.location) === home) ??
+    [...found].sort((a, b) => b.modified - a.modified)[0] ??
+    null
+  )
+}
+
+export async function removeLegacy(found: LegacyEnrollment[]): Promise<void> {
+  await Promise.all(found.map((e) => rm(e.file, { force: true })))
 }

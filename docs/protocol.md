@@ -27,17 +27,28 @@ with `OSB_TRUST_INTERNAL_HTTP=1`.
 
 ## Enrollment (OAuth 2.0 device authorization, RFC 8628)
 
-1. `POST {host}/oauth/device/code` with `client_id=osbplugin`, `name` and
-   `location` (the OpenCode directory).
+1. `POST {host}/oauth/device/code` with `client_id=osbplugin`, `name` (the
+   host name) and `location` (the home folder, or `OSB_WORKSPACE`).
 2. The TUI shows `verification_uri_complete` and `user_code`. `/osb-auth`
    reopens the dialog.
 3. The administrator approves or denies the device in the manager.
 4. The plugin polls `POST {host}/oauth/token` (honouring `interval` and
-   `slow_down`) until it receives a client token, then stores it per manager
-   and location with owner-only permissions.
+   `slow_down`) until it receives a client token. It stores the token as
+   `computer-<sha256(host, data folder)>.json` with owner-only permissions.
 
 Device codes expire after 10 minutes. A revoked token makes the plugin
 discard it and ask for authorization again.
+
+From 0.2.111 the plugin enrolls once per computer: one enrollment per manager
+and OpenCode data folder (`$XDG_DATA_HOME/opencode`). OpenCode loads the plugin
+once for each location in a process, and every one of those instances shares
+the same connection. When several OpenCode processes use the same data folder,
+only the process holding `connection-<key>.lock` (refreshed every 15 s,
+abandoned after 45 s or when its process exits) connects. The others report
+`standby`. On first start the plugin adopts one per-location enrollment left
+by 0.2.110 and older: the one for the home folder, otherwise the newest. It
+retires the rest with `POST {host}/api/client/retire`, sent with each one's
+own token.
 
 ## WebSocket
 

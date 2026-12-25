@@ -35,7 +35,10 @@ export type ApplyOptions = {
   mcp?: (value: RuntimeServers) => Promise<boolean>
   /** How files are shown by `sync.read`; conflict digests must match what the manager reads. */
   view?: (path: string, data: Buffer) => Buffer
+  /** Reloads domains in every loaded location; defaults to the given context only. */
+  reload?: (pick: (ctx: Plugin.Context) => Reloadable[]) => Promise<void>
 }
+type Reloadable = { reload(): Promise<void> }
 type RecordState = {
   files: Record<string, FileRecord>
   credentials: Record<string, CredentialRecord>
@@ -681,13 +684,14 @@ export function applyManagedSettings(
     } finally {
       if (owned) await unlink(lock).catch(() => {})
     }
+    const reload =
+      options.reload ??
+      (async (pick: (c: Plugin.Context) => Reloadable[]) => {
+        await Promise.allSettled(pick(ctx).map(async (domain) => domain.reload()))
+      })
     if (changed)
-      await Promise.allSettled(
-        [ctx.skill, ctx.agent, ctx.command, ctx.mcp, ctx.provider, ctx.model].map(async (domain) =>
-          domain.reload(),
-        ),
-      )
-    else if (mcpChanged) await ctx.mcp.reload().catch(() => {})
+      await reload((c) => [c.skill, c.agent, c.command, c.mcp, c.provider, c.model]).catch(() => {})
+    else if (mcpChanged) await reload((c) => [c.mcp]).catch(() => {})
     return result
   })
   queue = task.catch(() => {})

@@ -19,7 +19,7 @@ npx --yes @thedtvn/osb-setup@latest --host https://manager.example.com --sync
 It installs the plugin release that matches the installer. For GitHub installation without the npm registry:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.110/thedtvn-osb-setup-0.2.110.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.111/thedtvn-osb-setup-0.2.111.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 The existing `npx github:dtvnpoc/osbplugin install --host ... --sync` command also works. For a direct script download (no npm dependency install):
@@ -38,7 +38,7 @@ of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 {
   "plugins": [
     {
-      "package": "github:dtvnpoc/osbplugin#v0.2.110",
+      "package": "github:dtvnpoc/osbplugin#v0.2.111",
       "options": {
         "host": "https://manager.example.com",
         "sync": true,
@@ -66,10 +66,15 @@ The device flow needs only HTTPS access from both the browser and OpenCode to
 the manager, so it works through Cloudflare Tunnel or another public HTTPS
 reverse proxy.
 
-Tokens are stored per manager and OpenCode location under `~/.osbplugin`
-(override with `OSB_ENROLLMENT_DIR`) with owner-only permissions where the OS
-supports them. Sandbox containers enroll from `OSB_MANAGER_URL` and
-`OSB_CLIENT_TOKEN` instead.
+Each computer is authorized once per manager. Every OpenCode window, project
+folder and OpenCode process that shares one data folder
+(`~/.local/share/opencode`) appears as a single client, and only one of those
+processes holds the connection at a time. The rest show **standby** and take
+over when it exits. Tokens are stored under `~/.osbplugin` (override with
+`OSB_ENROLLMENT_DIR`) with owner-only permissions where the OS supports them.
+On upgrade from 0.2.110 or older, the plugin keeps one of the per-folder
+clients and removes the others from the manager. Sandbox containers enroll
+from `OSB_MANAGER_URL` and `OSB_CLIENT_TOKEN` instead.
 
 ## Managed settings
 

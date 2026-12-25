@@ -42,11 +42,15 @@ export default plugin.defineWindow((ctx) => {
         Toast.Info('OSB Manager', 'Connecting…')
         return
       }
+      if (status.state === 'standby') {
+        Toast.Info('OSB Manager', 'Connected through another OpenCode window on this computer')
+        return
+      }
       if (
         status.state !== 'pending' &&
         !(await Dialog.ConfirmAsync({
           title: 'Connect to OSB Manager',
-          body: `Authorize this location with ${status.host ?? 'your manager'}?`,
+          body: `Authorize this computer with ${status.host ?? 'your manager'}?`,
           confirmLabel: 'Authorize',
         }))
       )

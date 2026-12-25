@@ -193,12 +193,17 @@ export class McpAccess {
    * servers, so it is skipped when the rules are the same.
    */
   async update(ctx: Plugin.Context, value: unknown): Promise<void> {
+    if (await this.save(value)) await ctx.mcp.reload()
+  }
+
+  /** Stores new rules. Returns whether they changed, so MCP must be reloaded. */
+  async save(value: unknown): Promise<boolean> {
     const rules = parseRules(value ?? {})
     if (!rules) throw new Error('invalid_mcp_rules')
-    if (sameRules(rules, this.rules)) return
+    if (sameRules(rules, this.rules)) return false
     this.rules = rules
     await saveJSON(this.file, rules)
-    await ctx.mcp.reload()
+    return true
   }
 
   /** Saves synced servers. Returns whether MCP must be reloaded. */
@@ -208,6 +213,21 @@ export class McpAccess {
     if (JSON.stringify(runtime) === JSON.stringify(this.runtime)) return false
     await saveJSON(this.serversFile, runtime)
     return this.use(runtime)
+  }
+
+  /** Picks up rules and servers saved by the process connected to the manager. */
+  async poll(): Promise<boolean> {
+    let changed = false
+    try {
+      const rules = parseRules(JSON.parse(await readFile(this.file, 'utf8')))
+      if (rules && !sameRules(rules, this.rules)) {
+        this.rules = rules
+        changed = true
+      }
+    } catch {
+      // No rules saved yet.
+    }
+    return (await this.refresh()) || changed
   }
 
   /** Picks up servers saved by another instance. Returns whether they changed. */

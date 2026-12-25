@@ -70,6 +70,28 @@ export async function requestDeviceCode(
   }
 }
 
+/**
+ * Removes the client behind `token` from the manager. Used for enrollments
+ * this computer no longer uses. Returns false when the manager could not be
+ * reached, so the caller can try again later.
+ */
+export async function retireClient(host: string, token: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${host}/api/client/retire`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    })
+    await response.body?.cancel()
+    // 401: already revoked. Anything else (an older manager without this
+    // endpoint) leaves the entry for the admin and tries again next start.
+    return response.ok || response.status === 401
+  } catch {
+    return false
+  }
+}
+
 export async function waitForToken(
   host: string,
   authorization: DeviceAuthorization,

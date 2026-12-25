@@ -31,6 +31,18 @@ export default Plugin.define({
           return
         }
 
+        if (status.state === 'standby' || status.state === 'connecting') {
+          context.ui.toast.show({
+            title: 'OSB Manager',
+            message:
+              status.state === 'standby'
+                ? 'Connected through another OpenCode window on this computer'
+                : 'Connecting…',
+            variant: 'info',
+          })
+          return
+        }
+
         if (status.state === 'unconfigured') {
           await context.ui.dialog.alert({
             title: 'OSB Manager',
@@ -41,7 +53,7 @@ export default Plugin.define({
 
         const shouldConnect = await context.ui.dialog.confirm({
           title: 'Connect to OSB Manager',
-          message: `Authorize this OpenCode location with ${status.host ?? 'the configured manager'}?`,
+          message: `Authorize this computer with ${status.host ?? 'the configured manager'}?`,
           label: { confirm: 'Authorize', cancel: 'Later' },
         })
         if (!shouldConnect) {

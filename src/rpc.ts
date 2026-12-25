@@ -21,6 +21,7 @@ export const ManagerConnection = Rpc.define({
               'pending',
               'connecting',
               'connected',
+              'standby',
               'error',
             ],
           },
@@ -64,7 +65,15 @@ export const ManagerConnection = Rpc.define({
 })
 
 export type ConnectionStatus = {
-  state: 'unconfigured' | 'unauthenticated' | 'pending' | 'connecting' | 'connected' | 'error'
+  /** `standby`: another OpenCode process on this computer holds the connection. */
+  state:
+    | 'unconfigured'
+    | 'unauthenticated'
+    | 'pending'
+    | 'connecting'
+    | 'connected'
+    | 'standby'
+    | 'error'
   host?: string
   message?: string
   verificationUri?: string
