@@ -31,9 +31,29 @@ import {
 } from './settings.js'
 import { authOptedIn, pullCredentials } from './sync-auth.js'
 
-export const PLUGIN_VERSION = '0.2.108'
+export const PLUGIN_VERSION = '0.2.109'
 
 const MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024
+/**
+ * OpenCode events after which agents, models, plugins or MCP servers may
+ * differ. OpenCode 2.6.7 rejects the whole stream if one type is unknown, so
+ * only list types its /api/event accepts.
+ */
+export const CATALOG_TYPES = [
+  'plugin.updated',
+  'provider.updated',
+  'model.updated',
+  'models-dev.refreshed',
+  'agent.updated',
+  'command.updated',
+  'skill.updated',
+  'integration.updated',
+  'credential.updated',
+  'credential.switched',
+  'mcp.status.changed',
+  'config.updated',
+]
+const CATALOG_DEBOUNCE_MS = 1_500
 const MAX_RECONNECT_MS = 60_000
 
 function configRoot(): string {
@@ -88,6 +108,20 @@ export default Plugin.define({
     function startLive(enrollment: Enrollment, current: Channel): void {
       stopLive()
       const abort = new AbortController()
+      // OpenCode installs npm plugins and loads their providers and MCP servers
+      // after startup; tell the manager when the catalog changes so viewers
+      // refetch it instead of keeping the first, incomplete one.
+      let catalogTimer: NodeJS.Timeout | null = null
+      abort.signal.addEventListener('abort', () => catalogTimer && clearTimeout(catalogTimer))
+      const catalogChanged = () => {
+        if (catalogTimer) return
+        catalogTimer = setTimeout(() => {
+          catalogTimer = null
+          if (socket === current && !abort.signal.aborted) current.send({ type: 'catalog' })
+        }, CATALOG_DEBOUNCE_MS)
+      }
+      // Changes made while the stream was closed were missed; report one on every (re)open.
+      void followLocal(CATALOG_TYPES, catalogChanged, abort.signal, catalogChanged)
       const feed = new StatusFeed((frame) => {
         if (socket === current) current.send(frame)
       })
