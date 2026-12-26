@@ -105,7 +105,10 @@ test('header filters', () => {
 type Seen = { method: string; url: string; headers: IncomingMessage['headers']; body: number }
 
 /** A fake local OpenCode found through service.json, and a fake manager the tunnel dials. */
-async function harness(handler: (req: IncomingMessage, res: ServerResponse) => void) {
+async function harness(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+  onSocket?: (socket: WebSocket, req: IncomingMessage) => void,
+) {
   const root = await mkdtemp(join(tmpdir(), 'osb-tunnel-'))
   const seen: Seen[] = []
   const closed: string[] = []
@@ -116,6 +119,25 @@ async function harness(handler: (req: IncomingMessage, res: ServerResponse) => v
     res.on('close', () => closed.push(req.url!))
     handler(req, res)
   })
+  if (onSocket) {
+    // Local sockets: password checked like OpenCode, otherwise the HTTP handler answers.
+    const wss = new WebSocketServer({
+      noServer: true,
+      handleProtocols: (protocols) => (protocols.has('opencode.v1') ? 'opencode.v1' : false),
+    })
+    local.on('upgrade', (req, socket, head) => {
+      seen.push({ method: 'UPGRADE', url: req.url!, headers: req.headers, body: 0 })
+      const ok =
+        req.headers.authorization === 'Basic ' + Buffer.from('opencode:local-pw').toString('base64')
+      if (!ok || req.url!.includes('refuse')) {
+        socket.end(
+          'HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 13\r\n\r\n{"gone":true}',
+        )
+        return
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => onSocket(ws, req))
+    })
+  }
   local.listen(0, '127.0.0.1')
   await once(local, 'listening')
   const previous = process.env.XDG_STATE_HOME
@@ -258,14 +280,16 @@ test('refused requests never reach the local server', async () => {
     h.request(3, 'GET', '/api/%2e%2e/pair')
     h.request(5, 'GET', '/api/experimental/machine/file/read?path=x')
     h.request(7, 'CONNECT', '/api/session')
-    h.request(9, 'GET', '/api/session', { upgrade: true })
-    for (const id of [1, 3, 5, 7, 9]) await h.until(() => h.ended(id), `stream ${id}`)
-    assert.deepEqual([1, 3, 5, 7, 9].map(h.reset), [
+    h.request(9, 'POST', '/api/session', { upgrade: true })
+    h.request(11, 'GET', '/api/pair', { upgrade: true })
+    for (const id of [1, 3, 5, 7, 9, 11]) await h.until(() => h.ended(id), `stream ${id}`)
+    assert.deepEqual([1, 3, 5, 7, 9, 11].map(h.reset), [
       'blocked',
       'invalid_path',
       'blocked',
       'invalid_method',
-      'unsupported',
+      'invalid_request',
+      'blocked',
     ])
     await sleep(100)
     assert.equal(h.seen.length, 0)
@@ -392,6 +416,125 @@ test('closing the tunnel aborts every local request', async () => {
     await h.until(() => h.body(1).length > 0 && h.body(3).length > 0, 'both open')
     h.socket.close()
     await h.until(() => h.closed.length === 2, 'both local requests closed')
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('WebSocket upgrade: local password, subprotocol, messages both ways, close', async () => {
+  const got: string[] = []
+  let localClose: number | undefined
+  const h = await harness(
+    (_req, res) => res.end('{}'),
+    (ws) => {
+      ws.on('message', (data: Buffer, binary: boolean) => {
+        got.push(binary ? `bin:${data.length}` : data.toString())
+        ws.send(binary ? data : `echo:${data.toString()}`, { binary })
+      })
+      ws.on('close', (code) => (localClose = code))
+      ws.send('hello')
+    },
+  )
+  try {
+    h.request(1, 'GET', '/api/pty/pty_1/connect?ticket=t&cursor=0', {
+      upgrade: true,
+      headers: [
+        ['sec-websocket-protocol', 'opencode.v1, other'],
+        ['cookie', 'nope'],
+      ],
+    })
+    await h.until(() => !!h.response(1), 'socket answered')
+    assert.equal(h.response(1).status, 101)
+    assert.deepEqual(h.response(1).headers, [['sec-websocket-protocol', 'opencode.v1']])
+    const upgrade = h.seen.find((s) => s.method === 'UPGRADE')!
+    assert.equal(upgrade.url, '/api/pty/pty_1/connect?ticket=t&cursor=0')
+    assert.equal(upgrade.headers.cookie, undefined)
+    const texts = () =>
+      h
+        .of(1)
+        .filter((f) => f.kind === KIND.WS_TEXT)
+        .map((f) => f.payload.toString())
+    await h.until(() => texts().includes('hello'), 'local greeting arrives')
+
+    h.socket.send(encodeFrame(1, KIND.WS_TEXT, 'ls'))
+    h.socket.send(encodeFrame(1, KIND.WS_BINARY, Buffer.alloc(1000, 7)))
+    await h.until(() => texts().includes('echo:ls'), 'echo arrives')
+    await h.until(
+      () => h.of(1).some((f) => f.kind === KIND.WS_BINARY && f.payload.length === 1000),
+      'binary echo arrives',
+    )
+    assert.deepEqual(got, ['ls', 'bin:1000'])
+    // Each message the local socket took is credited back.
+    await h.until(
+      () =>
+        h
+          .of(1)
+          .filter((f) => f.kind === KIND.CREDIT)
+          .reduce((n, f) => n + f.payload.readUInt32BE(0), 0) === 1002,
+      'credits for both messages',
+    )
+
+    h.socket.send(encodeFrame(1, KIND.WS_CLOSE, Buffer.from([0x03, 0xe8, 0x62, 0x79, 0x65])))
+    await h.until(() => h.of(1).some((f) => f.kind === KIND.WS_CLOSE), 'close echoed')
+    const close = h.of(1).find((f) => f.kind === KIND.WS_CLOSE)!
+    assert.equal(close.payload.readUInt16BE(0), 1000)
+    await h.until(() => localClose === 1000, 'local socket closed')
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('WebSocket upgrade refused locally comes back as the HTTP answer', async () => {
+  const h = await harness(
+    (_req, res) => res.end('{}'),
+    () => undefined,
+  )
+  try {
+    h.request(1, 'GET', '/api/pty/refuse/connect', { upgrade: true })
+    await h.until(() => h.ended(1), 'answer complete')
+    assert.equal(h.response(1).status, 404)
+    assert.equal(h.body(1).toString(), '{"gone":true}')
+    assert.equal(h.of(1).at(-1)?.kind, KIND.END)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('WebSocket: local messages beyond the window wait for credit', async () => {
+  let local: WebSocket | undefined
+  const h = await harness(
+    (_req, res) => res.end('{}'),
+    (ws) => (local = ws),
+  )
+  try {
+    h.request(1, 'GET', '/api/pty/pty_2/connect', { upgrade: true })
+    await h.until(() => h.response(1)?.status === 101 && !!local, 'connected')
+    const chunk = Buffer.alloc(64 * 1024, 1)
+    for (let i = 0; i < 8; i++) local!.send(chunk)
+    const sent = () =>
+      h
+        .of(1)
+        .filter((f) => f.kind === KIND.WS_BINARY)
+        .reduce((n, f) => n + f.payload.length, 0)
+    await h.until(() => sent() >= WINDOW, 'window filled')
+    await sleep(200)
+    assert.equal(sent(), WINDOW, 'nothing beyond the window without credit')
+    h.socket.send(
+      encodeFrame(
+        1,
+        KIND.CREDIT,
+        (() => {
+          const b = Buffer.alloc(4)
+          b.writeUInt32BE(WINDOW, 0)
+          return b
+        })(),
+      ),
+    )
+    await h.until(() => sent() === 8 * chunk.length, 'the rest after credit')
+    // A RESET from the manager drops the local socket.
+    const closed = new Promise((r) => local!.once('close', r))
+    h.socket.send(encodeFrame(1, KIND.RESET, 'closed'))
+    await closed
   } finally {
     await h.cleanup()
   }

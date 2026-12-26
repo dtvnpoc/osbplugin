@@ -143,9 +143,34 @@ export function filterResponseHeaders(headers: Headers): [string, string][] {
   return out
 }
 
+/** Largest WebSocket message carried in one frame. */
+export const MAX_WS_MESSAGE = MAX_MESSAGE - 5
+
+/** A close code `ws` lets an endpoint send, or undefined for "no code" (1005). */
+export function sendableCloseCode(code: number): number | undefined {
+  return code === 1000 || (code >= 3000 && code <= 4999) ? code : undefined
+}
+
+export function closePayload(code: number, reason: string): Buffer {
+  const text = Buffer.from(reason).subarray(0, 123)
+  const out = Buffer.alloc(2 + text.length)
+  out.writeUInt16BE(code & 0xffff, 0)
+  text.copy(out, 2)
+  return out
+}
+
+type Socket = {
+  local: WebSocket | undefined
+  open: boolean
+  /** Messages from the manager not yet passed to the local socket. */
+  inbound: number
+  closing: boolean
+}
+
 type Stream = {
   abort: AbortController
   done: boolean
+  socket: Socket | undefined
   /** Response bytes sent and not yet credited by the manager. */
   outstanding: number
   wake: (() => void) | undefined
@@ -165,9 +190,10 @@ type RequestFrame = {
   path: string
   headers: Record<string, string>
   body: boolean
+  upgrade: boolean
 }
 
-function parseRequest(payload: Buffer): RequestFrame | string {
+export function parseRequest(payload: Buffer): RequestFrame | string {
   let value: Record<string, unknown>
   try {
     value = JSON.parse(payload.toString('utf8'))
@@ -175,17 +201,20 @@ function parseRequest(payload: Buffer): RequestFrame | string {
     return 'invalid_request'
   }
   if (!value || typeof value !== 'object') return 'invalid_request'
-  if (value.upgrade === true) return 'unsupported'
   if (typeof value.method !== 'string' || !METHODS.has(value.method)) return 'invalid_method'
   const refused = checkRequestPath(value.path)
   if (refused) return refused
   const body = value.body === true
   if (body && (value.method === 'GET' || value.method === 'HEAD')) return 'invalid_request'
+  // A WebSocket: a GET without a body, as browsers send it.
+  const upgrade = value.upgrade === true
+  if (upgrade && (value.method !== 'GET' || body)) return 'invalid_request'
   return {
     method: value.method,
     path: value.path as string,
     headers: filterRequestHeaders(value.headers),
     body,
+    upgrade,
   }
 }
 
@@ -231,6 +260,10 @@ export function attachTunnel(
     stream.abort.abort()
     stream.wake?.()
     stream.body?.wake?.()
+    if (stream.socket) {
+      stream.socket.closing = true
+      stream.socket.local?.terminate()
+    }
     if (reason !== undefined) send(id, KIND.RESET, reason.slice(0, 200))
   }
 
@@ -256,6 +289,9 @@ export function attachTunnel(
       const entry: Stream = {
         abort: new AbortController(),
         done: false,
+        socket: request.upgrade
+          ? { local: undefined, open: false, inbound: 0, closing: false }
+          : undefined,
         outstanding: 0,
         wake: undefined,
         body: request.body
@@ -263,10 +299,12 @@ export function attachTunnel(
           : undefined,
       }
       streams.set(id, entry)
-      void run(id, entry, request).catch(() => finish(id, 'unavailable'))
+      const work = request.upgrade ? openSocket(id, entry, request) : run(id, entry, request)
+      void work.catch(() => finish(id, 'unavailable'))
       return
     }
     if (!stream) return // Frames for a stream that already ended.
+    if (stream.socket) return socketFrame(id, stream, stream.socket, kind, payload)
     if (kind === KIND.DATA) {
       const body = stream.body
       if (!body || body.ended) return finish(id, 'protocol')
@@ -292,6 +330,154 @@ export function attachTunnel(
       finish(id, 'protocol')
     }
   })
+
+  /* ----- WebSockets (`upgrade: true`) ----- */
+
+  /** Frames from the manager for a socket stream. */
+  function socketFrame(id: number, stream: Stream, socket: Socket, kind: number, payload: Buffer) {
+    if (kind === KIND.RESET) return finish(id)
+    if (!socket.open) return finish(id, 'protocol') // Nothing but RESET before the 101.
+    if (kind === KIND.WS_TEXT || kind === KIND.WS_BINARY) {
+      // The manager may only start a message while under the window.
+      if (socket.inbound >= WINDOW || payload.length > MAX_WS_MESSAGE)
+        return finish(id, 'flow_control')
+      if (socket.closing) return
+      const size = payload.length
+      socket.inbound += size
+      const data = Buffer.from(payload)
+      socket.local!.send(
+        kind === KIND.WS_TEXT ? data.toString('utf8') : data,
+        { binary: kind === KIND.WS_BINARY },
+        () => {
+          socket.inbound -= size
+          if (size && !stream.done) send(id, KIND.CREDIT, credit(size))
+        },
+      )
+    } else if (kind === KIND.WS_CLOSE) {
+      if (socket.closing) return
+      socket.closing = true
+      const code = payload.length >= 2 ? sendableCloseCode(payload.readUInt16BE(0)) : undefined
+      const reason =
+        payload.length > 2 ? payload.subarray(2).toString('utf8').slice(0, 123) : undefined
+      // The local close event answers with our WS_CLOSE and ends the stream.
+      if (code === undefined) socket.local!.close()
+      else socket.local!.close(code, reason)
+    } else if (kind === KIND.CREDIT) {
+      if (payload.length !== 4) return finish(id, 'protocol')
+      stream.outstanding -= payload.readUInt32BE(0)
+      if (stream.outstanding < 0) return finish(id, 'flow_control')
+      flushSocket(id, stream, socket)
+    } else {
+      finish(id, 'protocol')
+    }
+  }
+
+  /** Messages from the local socket waiting for the manager's window. */
+  const held = new Map<number, { data: Buffer; binary: boolean }[]>()
+
+  function flushSocket(id: number, stream: Stream, socket: Socket) {
+    const queue = held.get(id)
+    while (queue?.length && stream.outstanding < WINDOW && !stream.done) {
+      const { data, binary } = queue.shift()!
+      stream.outstanding += data.length
+      send(id, binary ? KIND.WS_BINARY : KIND.WS_TEXT, data)
+    }
+    if (!queue?.length) {
+      held.delete(id)
+      if (socket.local?.isPaused) socket.local.resume()
+    }
+  }
+
+  async function openSocket(id: number, stream: Stream, request: RequestFrame) {
+    local ??= ownServer()
+    const { origin, password } = await local
+    if (stream.done) return
+    const socket = stream.socket!
+    const { 'sec-websocket-protocol': protocols, ...headers } = request.headers
+    const conn = new WebSocket(
+      origin.replace(/^http/i, 'ws') + request.path,
+      protocols
+        ? protocols
+            .split(',')
+            .map((p) => p.trim())
+            .filter(Boolean)
+        : [],
+      {
+        headers: {
+          ...headers,
+          Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
+        },
+        handshakeTimeout: 10_000,
+        maxPayload: MAX_WS_MESSAGE,
+        perMessageDeflate: false,
+        followRedirects: false,
+      },
+    )
+    socket.local = conn
+    conn.on('error', () => undefined)
+    conn.on('unexpected-response', (_req, res) => {
+      // An HTTP answer instead of a socket: pass it back like any response.
+      if (stream.done) return void res.destroy()
+      const status = res.statusCode === 401 ? 502 : (res.statusCode ?? 502)
+      const answer = new Headers()
+      for (const [name, value] of Object.entries(res.headers))
+        if (typeof value === 'string') answer.set(name, value)
+      send(id, KIND.RESPONSE, JSON.stringify({ status, headers: filterResponseHeaders(answer) }))
+      res.on('data', (chunk: Buffer) => {
+        for (let offset = 0; offset < chunk.length; offset += MAX_DATA)
+          send(id, KIND.DATA, chunk.subarray(offset, offset + MAX_DATA))
+      })
+      res.on('end', () => {
+        send(id, KIND.END)
+        streams.delete(id)
+        stream.done = true
+      })
+      res.on('error', () => finish(id, 'unavailable'))
+    })
+    conn.on('open', () => {
+      if (stream.done) return void conn.terminate()
+      socket.open = true
+      const answer: [string, string][] = conn.protocol
+        ? [['sec-websocket-protocol', conn.protocol]]
+        : []
+      send(id, KIND.RESPONSE, JSON.stringify({ status: 101, headers: answer }))
+    })
+    conn.on('message', (data: RawData, binary: boolean) => {
+      if (stream.done || !socket.open) return
+      const bytes = Array.isArray(data)
+        ? Buffer.concat(data)
+        : Buffer.isBuffer(data)
+          ? data
+          : Buffer.from(data as ArrayBuffer)
+      const queue = held.get(id)
+      if (!queue && stream.outstanding < WINDOW) {
+        stream.outstanding += bytes.length
+        send(id, binary ? KIND.WS_BINARY : KIND.WS_TEXT, bytes)
+        return
+      }
+      // Over the window: hold it and stop reading until the manager credits.
+      if (queue) queue.push({ data: bytes, binary })
+      else held.set(id, [{ data: bytes, binary }])
+      if (!conn.isPaused) conn.pause()
+    })
+    conn.on('close', (code: number, reason: Buffer) => {
+      held.delete(id)
+      if (stream.done) return
+      if (socket.open) {
+        // Messages still held are dropped: the socket is gone either way.
+        send(
+          id,
+          KIND.WS_CLOSE,
+          code === 1005 ? undefined : closePayload(code, reason.toString('utf8')),
+        )
+        streams.delete(id)
+        stream.done = true
+      } else if (!stream.done) {
+        // Never connected and no HTTP answer: the local server is not reachable.
+        finish(id, 'unavailable')
+      }
+    })
+  }
 
   /** The request body as the manager sends it, crediting bytes as the local request reads them. */
   function requestBody(id: number, stream: Stream): ReadableStream<Uint8Array> {
