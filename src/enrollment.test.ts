@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -177,5 +177,24 @@ test('one process holds the connection lock until it stops or goes quiet', async
     const old = new Date(Date.now() - LOCK_STALE_MS - 5_000)
     await utimes(file, old, old)
     assert.equal(await c.acquire(), true)
+  })
+})
+
+test('a lock left by a stopped copy in this process is free at once (location reload)', async () => {
+  await withDirs(async (dir) => {
+    const file = join(dir, 'enroll', 'connection-reload.lock')
+    const now = Date.now()
+    await mkdir(join(dir, 'enroll'), { recursive: true })
+    // Stamped by this process, by an owner that never released (stopped copy).
+    await writeFile(file, JSON.stringify({ owner: 'stopped-copy', pid: process.pid, at: now }))
+    const next = new ConnectionLock(file, () => now)
+    assert.equal(await next.acquire(), true, 'no wait for the stale timeout')
+    // A live owner in this process keeps it.
+    const other = new ConnectionLock(file, () => now)
+    assert.equal(await other.acquire(), false)
+    // Released while another copy was still starting: that copy takes it.
+    await next.release()
+    assert.equal(await other.acquire(), true)
+    await other.release()
   })
 })

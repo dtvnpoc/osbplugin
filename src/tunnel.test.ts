@@ -350,6 +350,34 @@ test('POST body streams through with credit', async () => {
   }
 })
 
+test('an answer sent before the body is read still arrives whole', async () => {
+  // OpenCode's interrupt answers without reading `{}`; the runtime then
+  // cancels the request body. That must not abort the answer (it was a 502).
+  const h = await harness((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': '21' })
+    res.end('{"interrupted":false}')
+  })
+  try {
+    for (const id of [1, 3, 5, 7, 9]) {
+      h.request(id, 'POST', '/api/session/ses_1/interrupt', {
+        body: true,
+        headers: [['content-type', 'application/json']],
+      })
+      await sleep(id === 1 ? 0 : 30)
+      h.socket.send(encodeFrame(id, KIND.DATA, Buffer.from('{}')))
+      h.socket.send(encodeFrame(id, KIND.END))
+    }
+    for (const id of [1, 3, 5, 7, 9]) await h.until(() => h.ended(id), `stream ${id}`)
+    for (const id of [1, 3, 5, 7, 9]) {
+      assert.equal(h.reset(id), undefined, `stream ${id} was not reset`)
+      assert.equal(h.response(id).status, 200)
+      assert.equal(h.body(id).toString(), '{"interrupted":false}')
+    }
+  } finally {
+    await h.cleanup()
+  }
+})
+
 test('event streams arrive incrementally and stop at the window until credited', async () => {
   let push: ((s: string) => void) | undefined
   const h = await harness((req, res) => {

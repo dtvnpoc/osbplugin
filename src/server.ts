@@ -40,7 +40,7 @@ import {
   withRuntimeMcp,
   type ManagedSnapshot,
 } from './settings.js'
-import { authOptedIn, pullCredentials } from './sync-auth.js'
+import { authOptedIn, ownServer, pullCredentials } from './sync-auth.js'
 import { PLUGIN_VERSION } from './version.js'
 
 export { PLUGIN_VERSION }
@@ -207,6 +207,10 @@ class Computer {
     this.lockTimer = this.reconnectTimer = null
     this.disconnect()
     await this.lock.release().catch(() => undefined)
+    // A copy that started meanwhile (location reload, plugin update) takes
+    // over now instead of on its next lock check.
+    for (const other of computers().values())
+      if (other !== this && other.host === this.host) void other.tick()
   }
 
   /** Takes or keeps the connection lock; standby processes poll shared state. */
@@ -222,7 +226,9 @@ class Computer {
     try {
       // A sandbox has its own token and no other OpenCode process.
       const owned = this.sandbox ? true : await this.lock.acquire()
-      if (this.stopped) return
+      // Stopped while acquiring: give the lock back, or the copy that replaces
+      // this one would wait for it to go stale.
+      if (this.stopped) return void (await this.lock.release().catch(() => undefined))
       if (!owned) {
         if (this.socket || this.enrollment) this.disconnect()
         this.enrollment = null
@@ -671,6 +677,39 @@ function computers(): Registry {
   return (scope[COMPUTERS] ??= new Map())
 }
 
+/** How long after the last location unloads before loading it again. */
+export const REVIVE_MS = 1_500
+
+/**
+ * The last location using this plugin unloaded (`/api/location/reload`, a
+ * config change). OpenCode loads locations on demand, so without a local
+ * request nothing would load the plugin again and the computer would stay
+ * offline for the manager. If no copy took over meanwhile, ask the local
+ * server for that location, which loads it and this plugin with it. At
+ * process exit the request just fails.
+ */
+function revive(host: string, directory: string): void {
+  const timer = setTimeout(async () => {
+    if ([...computers().values()].some((c) => c.host === host)) return
+    try {
+      const { origin, password } = await ownServer()
+      const response = await fetch(
+        `${origin}/api/location?location%5Bdirectory%5D=${encodeURIComponent(directory)}`,
+        {
+          headers: {
+            Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
+          },
+          signal: AbortSignal.timeout(15_000),
+        },
+      )
+      await response.body?.cancel()
+    } catch {
+      // The server is shutting down, or has no reachable endpoint.
+    }
+  }, REVIVE_MS)
+  timer.unref?.()
+}
+
 export default Plugin.define({
   id: 'osbplugin',
   async setup(ctx) {
@@ -737,6 +776,7 @@ export default Plugin.define({
         if (!computer.instances.size) {
           if (key && computers().get(key) === computer) computers().delete(key)
           await computer.stop()
+          revive(computer.host, ctx.location.directory)
         }
       }
       await instance.mcpTransform?.dispose()

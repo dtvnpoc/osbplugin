@@ -185,6 +185,8 @@ type Stream = {
         queued: number
         received: number
         ended: boolean
+        /** The local request stopped reading; the rest is credited and dropped. */
+        cancelled: boolean
         wake: (() => void) | undefined
       }
     | undefined
@@ -300,7 +302,7 @@ export function attachTunnel(
         outstanding: 0,
         wake: undefined,
         body: request.body
-          ? { queue: [], queued: 0, received: 0, ended: false, wake: undefined }
+          ? { queue: [], queued: 0, received: 0, ended: false, cancelled: false, wake: undefined }
           : undefined,
       }
       streams.set(id, entry)
@@ -317,6 +319,9 @@ export function attachTunnel(
       if (body.received > MAX_REQUEST_BODY) return finish(id, 'too_large')
       if (payload.length > MAX_DATA || body.queued + payload.length > WINDOW)
         return finish(id, 'flow_control')
+      // Nobody reads it any more: credit it so the manager's upload finishes.
+      if (body.cancelled)
+        return void (payload.length && send(id, KIND.CREDIT, credit(payload.length)))
       body.queue.push(Buffer.from(payload))
       body.queued += payload.length
       body.wake?.()
@@ -501,8 +506,15 @@ export function attachTunnel(
           } else if (body.ended) controller.close()
           else controller.error(new Error('stream reset'))
         },
+        // The local server answered without reading the whole body (Bun then
+        // cancels it). Only the body is dropped: aborting here would also kill
+        // the answer that is being read ("Answer too large" / 502 on the app).
         cancel() {
-          stream.abort.abort()
+          body.cancelled = true
+          if (body.queued && !stream.done) send(id, KIND.CREDIT, credit(body.queued))
+          body.queue = []
+          body.queued = 0
+          body.wake?.()
         },
       },
       { highWaterMark: 0 },

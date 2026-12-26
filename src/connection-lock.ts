@@ -26,6 +26,16 @@ function alive(pid: number): boolean {
   }
 }
 
+/**
+ * Owners in this process that hold or may still take their lock. A lock stamped
+ * with this process's pid but an owner not in here was left by a plugin copy
+ * that stopped (OpenCode reloaded the location): it is free at once, instead
+ * of keeping the computer offline until it goes stale.
+ */
+const LIVE_OWNERS: Set<string> = ((globalThis as Record<symbol, unknown>)[
+  Symbol.for('osbplugin.lockOwners')
+] ??= new Set<string>()) as Set<string>
+
 export class ConnectionLock {
   readonly owner = randomUUID()
   private held = false
@@ -83,6 +93,7 @@ export class ConnectionLock {
   /** Takes the lock if it is free or abandoned. */
   async acquire(attempts = 3): Promise<boolean> {
     if (this.held) return this.refresh()
+    LIVE_OWNERS.add(this.owner)
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 })
     try {
       // Exclusive create; a reader that catches it half-written sees a fresh, unreadable lock and waits.
@@ -103,7 +114,9 @@ export class ConnectionLock {
     const abandoned =
       holder === undefined
         ? this.now() - (await stat(this.file)).mtimeMs > LOCK_STALE_MS
-        : !alive(holder.pid) || this.now() - holder.at > LOCK_STALE_MS
+        : !alive(holder.pid) ||
+          this.now() - holder.at > LOCK_STALE_MS ||
+          (holder.pid === process.pid && !LIVE_OWNERS.has(holder.owner))
     if (!abandoned) return false
     await this.replace()
     // Two processes may take an abandoned lock at once; the last write wins.
@@ -125,6 +138,8 @@ export class ConnectionLock {
   }
 
   async release(): Promise<void> {
+    // At once, so a copy starting meanwhile in this process may take over.
+    LIVE_OWNERS.delete(this.owner)
     if (!this.held) return
     this.held = false
     const holder = await this.holder().catch(() => undefined)
