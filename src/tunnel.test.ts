@@ -88,6 +88,22 @@ test('header filters', () => {
     ]),
     { accept: 'text/event-stream', 'x-opencode-directory': '%2Fhome' },
   )
+  // Desktop's live browser tunnel needs its ticket headers; other x- headers stay out.
+  assert.deepEqual(
+    filterRequestHeaders([
+      ['x-opencode-browser-ticket', 't'],
+      ['x-opencode-browser-session', 'ses_1'],
+      ['x-opencode-browser-connection', 'c'],
+      ['x-opencode-browser-protocol', '1'],
+      ['x-opencode-browser-other', 'no'],
+    ]),
+    {
+      'x-opencode-browser-ticket': 't',
+      'x-opencode-browser-session': 'ses_1',
+      'x-opencode-browser-connection': 'c',
+      'x-opencode-browser-protocol': '1',
+    },
+  )
   const headers = new Headers({
     'content-type': 'application/json',
     'content-length': '2',

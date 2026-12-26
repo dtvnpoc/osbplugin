@@ -35,6 +35,11 @@ const REQUEST_HEADERS = new Set([
   'x-opencode-directory',
   'x-opencode-capabilities',
   'x-opencode-ticket',
+  // Desktop's live browser tunnel: a single-use ticket bound to one attachment.
+  'x-opencode-browser-ticket',
+  'x-opencode-browser-session',
+  'x-opencode-browser-connection',
+  'x-opencode-browser-protocol',
   'last-event-id',
   'if-none-match',
   'if-match',
@@ -517,7 +522,7 @@ export function attachTunnel(
     local ??= ownServer()
     const { origin, password } = await local
     if (stream.done) return
-    const init: RequestInit & { duplex?: 'half' } = {
+    const init: RequestInit & { duplex?: 'half'; timeout?: false } = {
       method: request.method,
       headers: {
         ...request.headers,
@@ -526,6 +531,9 @@ export function attachTunnel(
       },
       redirect: 'error',
       signal: stream.abort.signal,
+      // Bun: long polls (Desktop's browser attach) may wait hours for their answer.
+      // The manager or the app ends them by cancelling the stream.
+      timeout: false,
     }
     if (request.body) {
       init.body = requestBody(id, stream)
