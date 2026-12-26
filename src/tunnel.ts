@@ -1,0 +1,400 @@
+// Unified-API tunnel (osbmanager docs/unified-api.md, "plugin tunnel, protocol v1").
+// The manager carries HTTP requests for this computer's OpenCode server over one
+// multiplexed socket. Each stream is one request: the plugin checks it against its
+// own rules, adds the local password (which never leaves this computer) and streams
+// the answer back with per-stream flow control.
+import WebSocket, { type RawData } from 'ws'
+import { ownServer } from './sync-auth.js'
+import { PLUGIN_VERSION } from './version.js'
+
+export const KIND = {
+  REQUEST: 1,
+  RESPONSE: 2,
+  DATA: 3,
+  END: 4,
+  RESET: 5,
+  CREDIT: 6,
+  WS_TEXT: 7,
+  WS_BINARY: 8,
+  WS_CLOSE: 9,
+} as const
+
+export const MAX_DATA = 64 * 1024
+export const WINDOW = 256 * 1024
+export const MAX_STREAMS = 64
+export const MAX_REQUEST_BODY = 64 * 1024 * 1024
+const MAX_MESSAGE = (1 << 20) + 5
+const MAX_BUFFERED = 4 * 1024 * 1024
+const MAX_PATH = 16 * 1024
+const SILENCE_MS = 60_000
+
+const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const REQUEST_HEADERS = new Set([
+  'accept',
+  'content-type',
+  'x-opencode-directory',
+  'x-opencode-capabilities',
+  'x-opencode-ticket',
+  'last-event-id',
+  'if-none-match',
+  'if-match',
+  'if-modified-since',
+  'range',
+  'sec-websocket-protocol',
+])
+const RESPONSE_HEADERS = new Set([
+  'content-type',
+  'content-length',
+  'etag',
+  'last-modified',
+  'cache-control',
+  'content-disposition',
+  'content-range',
+  'accept-ranges',
+])
+
+export type Frame = { stream: number; kind: number; payload: Buffer }
+
+export function encodeFrame(stream: number, kind: number, payload?: Uint8Array | string): Buffer {
+  const body =
+    payload === undefined
+      ? Buffer.alloc(0)
+      : typeof payload === 'string'
+        ? Buffer.from(payload)
+        : Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength)
+  const frame = Buffer.alloc(5 + body.length)
+  frame.writeUInt32BE(stream >>> 0, 0)
+  frame[4] = kind
+  body.copy(frame, 5)
+  return frame
+}
+
+export function decodeFrame(data: Buffer): Frame | undefined {
+  if (data.length < 5) return undefined
+  return { stream: data.readUInt32BE(0), kind: data[4], payload: data.subarray(5) }
+}
+
+const credit = (n: number) => {
+  const bytes = Buffer.alloc(4)
+  bytes.writeUInt32BE(n, 0)
+  return bytes
+}
+
+/** Why a request path is refused, or undefined when it may reach the local server. */
+export function checkRequestPath(path: unknown): string | undefined {
+  if (typeof path !== 'string' || path.length > MAX_PATH) return 'invalid_path'
+  if (path.slice(0, 5).toLowerCase() !== '/api/' || /[\x00-\x20\x7f\\#]/.test(path))
+    return 'invalid_path'
+  const query = path.indexOf('?')
+  const segments = (query === -1 ? path : path.slice(0, query)).split('/').slice(1)
+  const decoded: string[] = []
+  for (const [index, segment] of segments.entries()) {
+    // An empty segment only as a trailing slash.
+    if (!segment && index !== segments.length - 1) return 'invalid_path'
+    let value: string
+    try {
+      value = decodeURIComponent(segment)
+    } catch {
+      return 'invalid_path'
+    }
+    // URL parsers treat %2e%2e like "..", so check the decoded form.
+    if (value === '.' || value === '..' || /[/\\?#\x00-\x1f\x7f]/.test(value)) return 'invalid_path'
+    decoded.push(value.toLowerCase())
+  }
+  if (blocked(decoded)) return 'blocked'
+  return undefined
+}
+
+/** Routes the manager may never reach, whatever it asks (docs/unified-api.md, "Blocked"). */
+function blocked([api, first, second]: string[]) {
+  return (
+    api !== 'api' ||
+    first === 'pair' ||
+    first === 'debug' ||
+    (first === 'rpc' && !!second?.startsWith('osbplugin')) ||
+    (first === 'experimental' && second === 'machine')
+  )
+}
+
+/** Request headers the local server may see, from the manager's `[[name, value]]` list. */
+export function filterRequestHeaders(headers: unknown): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!Array.isArray(headers)) return out
+  for (const pair of headers.slice(0, 64)) {
+    if (!Array.isArray(pair) || typeof pair[0] !== 'string' || typeof pair[1] !== 'string') continue
+    const name = pair[0].toLowerCase()
+    const value = pair[1]
+    if (!REQUEST_HEADERS.has(name) || value.length > 8192 || /[\r\n\0]/.test(value)) continue
+    out[name] = value
+  }
+  return out
+}
+
+/** Response headers passed back to the manager. */
+export function filterResponseHeaders(headers: Headers): [string, string][] {
+  const out: [string, string][] = []
+  // A body the HTTP client decoded no longer has the length the server sent.
+  const encoded = headers.has('content-encoding')
+  headers.forEach((value, key) => {
+    const name = key.toLowerCase()
+    if (name === 'content-length' && encoded) return
+    if (RESPONSE_HEADERS.has(name) || name.startsWith('x-opencode-')) out.push([name, value])
+  })
+  return out
+}
+
+type Stream = {
+  abort: AbortController
+  done: boolean
+  /** Response bytes sent and not yet credited by the manager. */
+  outstanding: number
+  wake: (() => void) | undefined
+  body:
+    | {
+        queue: Buffer[]
+        queued: number
+        received: number
+        ended: boolean
+        wake: (() => void) | undefined
+      }
+    | undefined
+}
+
+type RequestFrame = {
+  method: string
+  path: string
+  headers: Record<string, string>
+  body: boolean
+}
+
+function parseRequest(payload: Buffer): RequestFrame | string {
+  let value: Record<string, unknown>
+  try {
+    value = JSON.parse(payload.toString('utf8'))
+  } catch {
+    return 'invalid_request'
+  }
+  if (!value || typeof value !== 'object') return 'invalid_request'
+  if (value.upgrade === true) return 'unsupported'
+  if (typeof value.method !== 'string' || !METHODS.has(value.method)) return 'invalid_method'
+  const refused = checkRequestPath(value.path)
+  if (refused) return refused
+  const body = value.body === true
+  if (body && (value.method === 'GET' || value.method === 'HEAD')) return 'invalid_request'
+  return {
+    method: value.method,
+    path: value.path as string,
+    headers: filterRequestHeaders(value.headers),
+    body,
+  }
+}
+
+/** Opens the tunnel the manager asked for with `{type: "tunnel.open", ticket}`. */
+export function attachTunnel(
+  url: string,
+  bearer: string,
+  frame: Record<string, unknown>,
+  signal: AbortSignal,
+): void {
+  const { ticket } = frame
+  if (typeof ticket !== 'string' || !/^[a-f0-9]{64}$/i.test(ticket) || signal.aborted) return
+
+  const relay = new WebSocket(url, {
+    headers: {
+      Authorization: `Bearer ${bearer}`,
+      'x-osb-ticket': ticket,
+      'x-osb-plugin': PLUGIN_VERSION,
+    },
+    handshakeTimeout: 10_000,
+    maxPayload: MAX_MESSAGE,
+  })
+  const streams = new Map<number, Stream>()
+  let local: Promise<{ origin: string; password: string }> | undefined
+  let seen = Date.now()
+
+  const terminate = () => relay.terminate()
+  signal.addEventListener('abort', terminate, { once: true })
+  const silence = setInterval(() => {
+    if (Date.now() - seen > SILENCE_MS) relay.terminate()
+  }, 15_000)
+  silence.unref?.()
+
+  function send(stream: number, kind: number, payload?: Uint8Array | string) {
+    if (relay.readyState === WebSocket.OPEN) relay.send(encodeFrame(stream, kind, payload))
+  }
+
+  function finish(id: number, reason?: string) {
+    const stream = streams.get(id)
+    if (!stream) return
+    streams.delete(id)
+    stream.done = true
+    stream.abort.abort()
+    stream.wake?.()
+    stream.body?.wake?.()
+    if (reason !== undefined) send(id, KIND.RESET, reason.slice(0, 200))
+  }
+
+  relay.on('error', () => undefined)
+  relay.on('ping', () => (seen = Date.now()))
+  relay.on('close', () => {
+    clearInterval(silence)
+    signal.removeEventListener('abort', terminate)
+    for (const id of [...streams.keys()]) finish(id)
+  })
+  relay.on('message', (data: RawData, binary) => {
+    seen = Date.now()
+    if (!binary || !Buffer.isBuffer(data)) return
+    const frame = decodeFrame(data)
+    if (!frame) return
+    const { stream: id, kind, payload } = frame
+    const stream = streams.get(id)
+    if (kind === KIND.REQUEST) {
+      if (stream || id === 0) return finish(id, 'protocol')
+      const request = parseRequest(payload)
+      if (typeof request === 'string') return send(id, KIND.RESET, request)
+      if (streams.size >= MAX_STREAMS) return send(id, KIND.RESET, 'busy')
+      const entry: Stream = {
+        abort: new AbortController(),
+        done: false,
+        outstanding: 0,
+        wake: undefined,
+        body: request.body
+          ? { queue: [], queued: 0, received: 0, ended: false, wake: undefined }
+          : undefined,
+      }
+      streams.set(id, entry)
+      void run(id, entry, request).catch(() => finish(id, 'unavailable'))
+      return
+    }
+    if (!stream) return // Frames for a stream that already ended.
+    if (kind === KIND.DATA) {
+      const body = stream.body
+      if (!body || body.ended) return finish(id, 'protocol')
+      body.received += payload.length
+      if (body.received > MAX_REQUEST_BODY) return finish(id, 'too_large')
+      if (payload.length > MAX_DATA || body.queued + payload.length > WINDOW)
+        return finish(id, 'flow_control')
+      body.queue.push(Buffer.from(payload))
+      body.queued += payload.length
+      body.wake?.()
+    } else if (kind === KIND.END) {
+      if (!stream.body || stream.body.ended) return finish(id, 'protocol')
+      stream.body.ended = true
+      stream.body.wake?.()
+    } else if (kind === KIND.CREDIT) {
+      if (payload.length !== 4) return finish(id, 'protocol')
+      stream.outstanding -= payload.readUInt32BE(0)
+      if (stream.outstanding < 0) return finish(id, 'flow_control')
+      stream.wake?.()
+    } else if (kind === KIND.RESET) {
+      finish(id)
+    } else {
+      finish(id, 'protocol')
+    }
+  })
+
+  /** The request body as the manager sends it, crediting bytes as the local request reads them. */
+  function requestBody(id: number, stream: Stream): ReadableStream<Uint8Array> {
+    const body = stream.body!
+    return new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          while (!body.queue.length && !body.ended && !stream.done)
+            await new Promise<void>((resolve) => (body.wake = resolve))
+          body.wake = undefined
+          const chunk = body.queue.shift()
+          if (chunk) {
+            body.queued -= chunk.length
+            controller.enqueue(new Uint8Array(chunk))
+            send(id, KIND.CREDIT, credit(chunk.length))
+          } else if (body.ended) controller.close()
+          else controller.error(new Error('stream reset'))
+        },
+        cancel() {
+          stream.abort.abort()
+        },
+      },
+      { highWaterMark: 0 },
+    )
+  }
+
+  /** Waits until the manager has room for `size` more bytes of this stream. */
+  async function room(stream: Stream, size: number) {
+    while (!stream.done && stream.outstanding + size > WINDOW)
+      await new Promise<void>((resolve) => (stream.wake = resolve))
+    stream.wake = undefined
+    while (!stream.done && relay.bufferedAmount > MAX_BUFFERED)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+
+  async function run(id: number, stream: Stream, request: RequestFrame) {
+    local ??= ownServer()
+    const { origin, password } = await local
+    if (stream.done) return
+    const init: RequestInit & { duplex?: 'half' } = {
+      method: request.method,
+      headers: {
+        ...request.headers,
+        Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
+        'accept-encoding': 'identity',
+      },
+      redirect: 'error',
+      signal: stream.abort.signal,
+    }
+    if (request.body) {
+      init.body = requestBody(id, stream)
+      init.duplex = 'half'
+    }
+    const response = await fetch(origin + request.path, init)
+    if (stream.done) return void response.body?.cancel().catch(() => undefined)
+    if (response.status === 401) {
+      // The local server refused the plugin's own password: not the app's fault.
+      void response.body?.cancel().catch(() => undefined)
+      send(
+        id,
+        KIND.RESPONSE,
+        JSON.stringify({ status: 502, headers: [['content-type', 'application/json']] }),
+      )
+      send(
+        id,
+        KIND.DATA,
+        JSON.stringify({
+          _tag: 'ServiceUnavailableError',
+          message: 'This computer refused the OSB plugin',
+        }),
+      )
+      send(id, KIND.END)
+      streams.delete(id)
+      stream.done = true
+      stream.body?.wake?.()
+      return
+    }
+    send(
+      id,
+      KIND.RESPONSE,
+      JSON.stringify({ status: response.status, headers: filterResponseHeaders(response.headers) }),
+    )
+    const reader = response.body?.getReader()
+    try {
+      while (reader) {
+        const { done, value } = await reader.read()
+        if (done) break
+        for (let offset = 0; offset < value.length; offset += MAX_DATA) {
+          const chunk = value.subarray(offset, offset + MAX_DATA)
+          await room(stream, chunk.length)
+          if (stream.done) return
+          stream.outstanding += chunk.length
+          send(id, KIND.DATA, chunk)
+        }
+      }
+    } finally {
+      if (stream.done) void reader?.cancel().catch(() => undefined)
+    }
+    if (stream.done) return
+    send(id, KIND.END)
+    // The answer is complete; any request body still arriving is dropped.
+    streams.delete(id)
+    stream.done = true
+    stream.body?.wake?.()
+  }
+}

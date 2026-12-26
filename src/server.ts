@@ -27,6 +27,7 @@ import { attachBrowserPreview } from './browser-attachment.js'
 import { attachBrowserTunnel } from './browser-tunnel.js'
 import { attachEventStream } from './event-stream.js'
 import { attachPty } from './pty.js'
+import { attachTunnel } from './tunnel.js'
 import { callOpenCode, localGet, sessionLocation } from './opencode-api.js'
 import { EventsSocket, StatusFeed, STATUS_TYPES, followLocal, loadSnapshot } from './events.js'
 import { ManagerConnection, type AuthorizationPrompt, type ConnectionStatus } from './rpc.js'
@@ -449,6 +450,7 @@ class Computer {
         Authorization: `Bearer ${enrollment.token}`,
         'x-osb-plugin': PLUGIN_VERSION,
         'x-osb-events': '1',
+        'x-osb-tunnel': '1',
         [COMPRESSION_HEADER]: codecs.join(', '),
         ...(this.syncEnabled ? { 'x-osb-sync': '1', 'x-osb-access': '1' } : {}),
         ...(syncAuth ? { 'x-osb-sync-auth': '1' } : {}),
@@ -523,6 +525,13 @@ class Computer {
       } else if (frame.type === 'browser-tunnel.open' && live) {
         attachBrowserTunnel(
           websocketUrl(enrollment.host, '/ws/client/browser-tunnel'),
+          enrollment.token,
+          frame,
+          live.abort.signal,
+        )
+      } else if (frame.type === 'tunnel.open' && live) {
+        attachTunnel(
+          websocketUrl(enrollment.host, '/ws/client/tunnel'),
           enrollment.token,
           frame,
           live.abort.signal,
