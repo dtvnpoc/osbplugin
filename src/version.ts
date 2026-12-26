@@ -1,2 +1,2 @@
 /** Sent to the manager as `x-osb-plugin`; bump with package.json on release. */
-export const PLUGIN_VERSION = '0.2.114'
+export const PLUGIN_VERSION = '0.2.115'

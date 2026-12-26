@@ -19,7 +19,7 @@ npx --yes @thedtvn/osb-setup@latest --host https://manager.example.com --sync
 It installs the plugin release that matches the installer. For GitHub installation without the npm registry:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.114/thedtvn-osb-setup-0.2.114.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.115/thedtvn-osb-setup-0.2.115.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 The existing `npx github:dtvnpoc/osbplugin install --host ... --sync` command also works. For a direct script download (no npm dependency install):
@@ -38,7 +38,7 @@ of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 {
   "plugins": [
     {
-      "package": "github:dtvnpoc/osbplugin#v0.2.114",
+      "package": "github:dtvnpoc/osbplugin#v0.2.115",
       "options": {
         "host": "https://manager.example.com",
         "sync": true,

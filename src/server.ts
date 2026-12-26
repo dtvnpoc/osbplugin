@@ -66,9 +66,24 @@ export const CATALOG_TYPES = [
   'config.updated',
 ]
 const CATALOG_DEBOUNCE_MS = 1_500
-const MAX_RECONNECT_MS = 60_000
+// A lost connection is retried quickly at first; the cap keeps a computer
+// that was offline for a while from waiting a full minute after it is back.
+const MAX_RECONNECT_MS = 15_000
+/** The manager pings every 15 s; this long without anything means the link is dead. */
+const SILENCE_MS = 50_000
 
 type Context = Plugin.Context
+
+/** A short, single-line reason from a failed request. */
+function errorText(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' && error && 'message' in error
+        ? String((error as { message: unknown }).message)
+        : String(error)
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 300) || 'Unknown error'
+}
 
 function configRoot(): string {
   return join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'opencode')
@@ -333,10 +348,14 @@ class Computer {
 
   private scheduleReconnect(enrollment: Enrollment): void {
     if (this.stopped || this.reconnectTimer) return
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null
-      if (this.enrollment === enrollment) this.connect(enrollment)
-    }, this.reconnectDelay)
+    this.reconnectTimer = setTimeout(
+      () => {
+        this.reconnectTimer = null
+        if (this.enrollment === enrollment) this.connect(enrollment)
+        // Jitter: after a manager restart, computers don't all knock at once.
+      },
+      this.reconnectDelay * (0.75 + Math.random() * 0.5),
+    )
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, MAX_RECONNECT_MS)
   }
 
@@ -430,12 +449,15 @@ class Computer {
         return
       }
       current.sendText(response)
-    } catch {
+    } catch (error) {
       if (this.socket === current)
         this.send({
           type: 'response',
           id: frame.id,
           error: frame.method === 'sync.credentials' ? 'credentials_unavailable' : 'request_failed',
+          // What went wrong, for the manager to show (never secrets: these
+          // are OpenCode and validation errors).
+          ...(frame.method === 'sync.credentials' ? {} : { message: errorText(error) }),
         })
     }
   }
@@ -461,16 +483,31 @@ class Computer {
     const current = new Channel(ws, codecs)
     this.socket = current
 
+    // The manager pings every 15 s. A connection that went quiet (a proxy or
+    // NAT dropped it without a FIN) would otherwise look open for minutes,
+    // with the computer offline in the manager and nothing reconnecting.
+    let seen = Date.now()
+    const silence = setInterval(() => {
+      if (Date.now() - seen > SILENCE_MS) ws.terminate()
+    }, 10_000)
+    silence.unref?.()
+    ws.on('ping', () => (seen = Date.now()))
+    ws.on('pong', () => (seen = Date.now()))
+
     ws.on('upgrade', (response) => current.accept(response.headers[COMPRESSION_HEADER]))
 
     ws.on('open', () => {
       if (this.socket !== current || this.stopped) return
+      seen = Date.now()
       this.reconnectDelay = 1_000
       this.setStatus({ state: 'connected' })
       this.startLive(enrollment, current)
     })
 
-    ws.on('message', (data, isBinary) => current.receive(data, isBinary, handleFrame))
+    ws.on('message', (data, isBinary) => {
+      seen = Date.now()
+      current.receive(data, isBinary, handleFrame)
+    })
 
     const handleFrame = (value: unknown): void => {
       const live = this.live
@@ -567,6 +604,7 @@ class Computer {
     })
 
     ws.on('close', () => {
+      clearInterval(silence)
       if (this.socket === current) {
         this.socket = null
         this.stopLive()

@@ -107,6 +107,36 @@ export async function ownServer(): Promise<{ origin: string; password: string }>
     if (service.pid === process.pid && typeof service.password === 'string' && service.password)
       return { origin: localOrigin(service.url), password: service.password }
   } catch {}
+  // `serve --service` takes port and password from its service config (a
+  // sandbox's fixed one), and registers only once it listens.
+  if (process.argv.includes('--service')) {
+    try {
+      const config = JSON.parse(
+        await safeLocalFile(
+          join(
+            process.env.XDG_CONFIG_HOME || join(homedir(), '.config'),
+            'opencode',
+            'service.json',
+          ),
+          16384,
+        ),
+      )
+      if (
+        Number.isInteger(config.port) &&
+        config.port > 0 &&
+        config.port < 65536 &&
+        typeof config.password === 'string' &&
+        config.password
+      ) {
+        const host =
+          typeof config.hostname === 'string' && /^[\w.-]+$/.test(config.hostname)
+            ? config.hostname
+            : '127.0.0.1'
+        const local = host === '0.0.0.0' || host === 'localhost' ? '127.0.0.1' : host
+        return { origin: localOrigin(`http://${local}:${config.port}`), password: config.password }
+      }
+    } catch {}
+  }
   const port = argvOption('--port'),
     hostname = argvOption('--hostname'),
     password = process.env.OPENCODE_PASSWORD || process.env.OPENCODE_SERVER_PASSWORD
