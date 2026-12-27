@@ -1,20 +1,48 @@
 # @thedtvn/osb-setup
 
-Dependency-free installer for the [OSB Manager OpenCode plugin](https://github.com/dtvnpoc/osbplugin).
-Requires Node.js 20 or newer.
+Installer for the [OSB Manager OpenCode plugin](https://github.com/dtvnpoc/osbplugin).
+It adds the plugin to your OpenCode config so the computer can connect to your
+OSB Manager. No dependencies; needs Node.js 20 or newer.
 
-After npm publication:
+## Connect a computer
 
-```sh
-npx --yes @thedtvn/osb-setup@latest --host https://manager.example.com --sync
-```
-
-Alternatively, without the npm registry, use the GitHub release tarball:
+Open **Connect a client** in OSB Manager and copy the command shown there. It
+looks like this and includes a one-time setup code:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.117/thedtvn-osb-setup-0.2.117.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes @thedtvn/osb-setup@latest --host https://manager.example.com --sync --code 123456
 ```
 
-`install` is optional. Add `--project` to configure the current project's `.opencode` directory rather than the global config. Global `--sync` also enables provider and MCP login sharing; add `--no-sync-auth` to keep logins local. See the [plugin README](https://github.com/dtvnpoc/osbplugin#readme) for details.
+The code is valid for 10 minutes and connects one computer, with no approval
+step: once OpenCode loads the plugin, the computer shows up in the manager.
 
-Maintainers: run `npm run build:installer` in the repository root before `npm pack ./setup-osb`. The generated bundle is copied from `bin/install.mjs` and includes jsonc-parser; its license is included in the package.
+Without `--code`, run **Connect to OSB Manager** in OpenCode (`/osb-auth` in
+the TUI). It opens the manager's sign-in page; check that the code matches and
+choose **Allow**.
+
+If OpenCode is already open, it picks up the config change by itself (use
+`/reload` if it does not).
+
+## Options
+
+| Option           | Meaning                                                                   |
+| ---------------- | ------------------------------------------------------------------------- |
+| `--host <url>`   | Your OSB Manager address (required)                                       |
+| `--code <code>`  | One-time 6-digit setup code from the Connect page                         |
+| `--sync`         | Let the manager sync OpenCode settings; global installs also share logins |
+| `--no-sync-auth` | With `--sync`, keep provider and MCP logins on this computer              |
+| `--project`      | Configure the current project's `.opencode` folder instead of the global config |
+| `--package`      | Plugin spec to write, for example a local path while developing           |
+
+`install` before the options is optional.
+
+## Without the npm registry
+
+Each GitHub release has the same installer as a tarball:
+
+```sh
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.118/thedtvn-osb-setup-0.2.118.tgz -- setup-osb --host https://manager.example.com --sync
+```
+
+See the [plugin README](https://github.com/dtvnpoc/osbplugin#readme) for
+everything else.

@@ -1,7 +1,18 @@
 {
   "name": "@thedtvn/osb-setup",
-  "version": "0.2.117",
-  "description": "Standalone installer for the OSB Manager OpenCode plugin",
+  "version": "0.2.118",
+  "description": "Connect a computer running OpenCode to OSB Manager: installs and configures the osbplugin plugin",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "osb-manager",
+    "osbplugin",
+    "installer"
+  ],
+  "homepage": "https://github.com/dtvnpoc/osbplugin/tree/main/setup-osb#readme",
+  "bugs": {
+    "url": "https://github.com/dtvnpoc/osbplugin/issues"
+  },
   "type": "module",
   "bin": {
     "osb-setup": "install.mjs",
@@ -9,7 +20,8 @@
   },
   "files": [
     "install.mjs",
-    "jsonc-parser.LICENSE.md"
+    "jsonc-parser.LICENSE.md",
+    "README.md"
   ],
   "publishConfig": {
     "access": "public"
