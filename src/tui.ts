@@ -7,7 +7,7 @@ function formatPrompt(prompt: AuthorizationPrompt): string {
     `Open: ${prompt.verificationUri}`,
     `Code: ${prompt.userCode}`,
     '',
-    'Approve this device in OSB Manager after confirming the code matches.',
+    'Sign in there and choose Allow if it shows the same code.',
     `The code expires in about ${minutes} minute${minutes === 1 ? '' : 's'}.`,
   ].join('\n')
 }

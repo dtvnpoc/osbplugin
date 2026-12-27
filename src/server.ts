@@ -5,7 +5,7 @@ import WebSocket from 'ws'
 import { McpAccess } from './access.js'
 import { Channel, COMPRESSION_HEADER, MAX_MESSAGE_BYTES, supportedCodecs } from './compression.js'
 import { ConnectionLock, LOCK_REFRESH_MS } from './connection-lock.js'
-import { requestDeviceCode, retireClient, waitForToken } from './device-flow.js'
+import { enrollWithSetupCode, requestDeviceCode, retireClient, waitForToken } from './device-flow.js'
 import {
   computerKey,
   computerLocation,
@@ -13,6 +13,7 @@ import {
   forgetComputerEnrollment,
   legacyEnrollments,
   loadComputerEnrollment,
+  takeSetupCode,
   markMigrated,
   migrated,
   normalizeHost,
@@ -266,6 +267,23 @@ class Computer {
     if (saved) {
       if (legacy.length) void this.retire(legacy, saved)
       return saved
+    }
+    // Installed with `--code`: the admin made the code, so no approval step.
+    const code = await takeSetupCode(this.host)
+    if (code) {
+      const issued = await enrollWithSetupCode(this.host, hostname(), this.location, code).catch(() => null)
+      if (issued) {
+        const enrollment = {
+          host: this.host,
+          location: this.location,
+          clientId: issued.clientId,
+          token: issued.accessToken,
+        }
+        await saveComputerEnrollment(enrollment)
+        await markMigrated(this.host)
+        if (legacy.length) void this.retire(legacy, enrollment)
+        return enrollment
+      }
     }
     if (await migrated(this.host)) return null
     const keep = pickLegacy(legacy)

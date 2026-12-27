@@ -16,6 +16,7 @@ import {
   pickLegacy,
   removeLegacy,
   saveComputerEnrollment,
+  takeSetupCode,
 } from './enrollment.js'
 
 const HOST = 'https://osb.example.com'
@@ -196,5 +197,35 @@ test('a lock left by a stopped copy in this process is free at once (location re
     await next.release()
     assert.equal(await other.acquire(), true)
     await other.release()
+  })
+})
+
+test('takeSetupCode: once, only for its manager, only 6 digits, not stale', async () => {
+  await withDirs(async () => {
+    const dir = process.env.OSB_ENROLLMENT_DIR!
+    await mkdir(dir, { recursive: true })
+    const file = join(dir, `setup-${createHash('sha256').update(HOST).digest('hex')}.json`)
+    const put = (value: unknown, age = 0) =>
+      writeFile(file, JSON.stringify(value)).then(() => {
+        const when = new Date(Date.now() - age)
+        return utimes(file, when, when)
+      })
+
+    await put({ origin: HOST, code: '042917' })
+    assert.equal(await takeSetupCode(HOST), '042917')
+    assert.equal(await takeSetupCode(HOST), null, 'used up')
+    assert.deepEqual((await readdir(dir)).filter((f) => f.startsWith('setup-')), [])
+
+    await put({ origin: 'https://other.example.com', code: '042917' })
+    assert.equal(await takeSetupCode(HOST), null)
+    await put({ origin: HOST, code: '42917' })
+    assert.equal(await takeSetupCode(HOST), null)
+    await put({ origin: HOST, code: '042917' }, 20 * 60 * 1000)
+    assert.equal(await takeSetupCode(HOST), null, 'stale')
+
+    // Two processes racing: exactly one gets it.
+    await put({ origin: HOST, code: '777777' })
+    const both = await Promise.all([takeSetupCode(HOST), takeSetupCode(HOST)])
+    assert.deepEqual(both.filter(Boolean), ['777777'])
   })
 })

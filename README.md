@@ -19,7 +19,7 @@ npx --yes @thedtvn/osb-setup@latest --host https://manager.example.com --sync
 It installs the plugin release that matches the installer. For GitHub installation without the npm registry:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.116/thedtvn-osb-setup-0.2.116.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.117/thedtvn-osb-setup-0.2.117.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 The existing `npx github:dtvnpoc/osbplugin install --host ... --sync` command also works. For a direct script download (no npm dependency install):
@@ -38,7 +38,7 @@ of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 {
   "plugins": [
     {
-      "package": "github:dtvnpoc/osbplugin#v0.2.116",
+      "package": "github:dtvnpoc/osbplugin#v0.2.117",
       "options": {
         "host": "https://manager.example.com",
         "sync": true,
@@ -54,13 +54,20 @@ of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 | `--no-sync-auth` | Keep provider and MCP logins local (global `--sync` otherwise shares them) |
 | `--project`   | Write the current project's `.opencode` config instead     |
 | `--package`   | Plugin spec to write, for example a local path while developing       |
+| `--code`      | One-time 6-digit setup code from the manager's Connect page: the computer connects with no approval step |
 
 ## Authorization
 
-In Desktop, enable the OSB Manager GUI extension and choose **Connect to OSB Manager** in the command palette (`/osb-auth`). In TUI, the plugin asks whether to connect.
-Choosing **Authorize** shows a manager URL and an OAuth device code. Open the
-URL, compare the code, and approve the device in OSB Manager. Run `/osb-auth`
-to reopen the dialog.
+The Connect page in OSB Manager gives a command with a one-time setup code
+(`--code 123456`, valid 10 minutes, one computer). With it, the plugin connects
+on its own the first time OpenCode loads it; nothing has to be approved.
+
+Without a code, in Desktop enable the OSB Manager GUI extension and choose
+**Connect to OSB Manager** in the command palette (`/osb-auth`). In TUI, the
+plugin asks whether to connect. Choosing **Authorize** opens the manager's
+sign-in page (`/auth/device/<code>`), like an OAuth consent screen: sign in,
+check that the code matches, and choose **Allow**. Run `/osb-auth` to reopen
+the dialog.
 
 The device flow needs only HTTPS access from both the browser and OpenCode to
 the manager, so it works through Cloudflare Tunnel or another public HTTPS

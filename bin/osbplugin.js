@@ -24,6 +24,8 @@ Options:
               Restart OpenCode after changing consent; project installs never change consent.
   --project   Write the project .opencode config instead of global config.
   --package   Plugin spec written to the config (default: ${DEFAULT_PACKAGE}).
+  --code      One-time 6-digit setup code from the manager's Connect page: this computer is
+              connected without an approval step.
 `)
 }
 
@@ -97,6 +99,10 @@ async function install(args) {
   ) {
     throw new Error('--sync-auth requires --sync and a global installation')
   }
+  const setupCode = option(args, '--code')
+  if (setupCode !== undefined && !/^\d{6}$/.test(setupCode)) {
+    throw new Error('--code must be the 6-digit setup code from the Connect page')
+  }
   const pluginPackage = option(args, '--package') ?? DEFAULT_PACKAGE
   const file = args.includes('--project') ? projectConfigFile() : globalConfigFile()
   const original = existsSync(file)
@@ -161,11 +167,27 @@ async function install(args) {
     }
     console.log('Restart OpenCode to apply the login sync consent change.')
   }
+  if (setupCode) {
+    // The plugin takes it once, on its next start or lock check, and enrolls
+    // without an approval step. Only this user can read it.
+    const dir = process.env.OSB_ENROLLMENT_DIR ?? join(homedir(), '.osbplugin')
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    const info = await lstat(dir)
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Unsafe enrollment directory')
+    const target = join(dir, `setup-${createHash('sha256').update(host).digest('hex')}.json`)
+    const tmp = `${target}.${randomUUID()}.tmp`
+    await writeFile(tmp, JSON.stringify({ origin: host, code: setupCode }), { mode: 0o600, flag: 'wx' })
+    await rename(tmp, target)
+  }
   console.log(`Configured ${pluginPackage} in ${file}`)
   console.log(
     'OpenCode reloads config automatically. If it is already open, use /reload if needed.',
   )
-  console.log('When prompted, choose Authorize and approve the displayed code in OSB Manager.')
+  console.log(
+    setupCode
+      ? 'This computer connects to OSB Manager on its own once OpenCode loads the plugin (within about 15 seconds).'
+      : 'Then run "Connect to OSB Manager" in OpenCode (/osb-auth in TUI) and allow the computer on the page it opens.',
+  )
 }
 
 const args = process.argv.slice(2)

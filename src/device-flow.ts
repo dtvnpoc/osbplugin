@@ -71,6 +71,27 @@ export async function requestDeviceCode(
 }
 
 /**
+ * Enrolls with a one-time setup code from the manager's Connect page: no
+ * approval step, the token comes back at once. Null when the code was not
+ * accepted (expired or used), so the caller falls back to the device flow.
+ */
+export async function enrollWithSetupCode(
+  host: string,
+  name: string,
+  location: string,
+  code: string,
+): Promise<IssuedToken | null> {
+  const { ok, data } = await postForm(host, '/oauth/device/code', {
+    client_id: CLIENT_ID,
+    name,
+    location,
+    setup_code: code,
+  })
+  if (!ok || typeof data.access_token !== 'string') return null
+  return { accessToken: text(data, 'access_token'), clientId: text(data, 'client_id') }
+}
+
+/**
  * Removes the client behind `token` from the manager. Used for enrollments
  * this computer no longer uses. Returns false when the manager could not be
  * reached, so the caller can try again later.

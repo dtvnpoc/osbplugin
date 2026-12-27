@@ -64,14 +64,13 @@ export default plugin.defineWindow((ctx) => {
           : await rpc<Prompt>('authorize')
       const open = await Dialog.ConfirmAsync({
         title: 'Authorize OpenCode',
-        body: `Code: ${prompt.userCode}\n\n${prompt.verificationUri}\n\nApprove the matching code in OSB Manager.`,
-        confirmLabel: 'Open browser',
+        body: `Code: ${prompt.userCode}\n\nSign in on the page that opens and choose Allow if it shows the same code.`,
+        confirmLabel: 'Open sign-in page',
         cancelLabel: 'Later',
       })
       if (open) {
-        System.CopyText(prompt.userCode)
         System.OpenExternal(prompt.verificationUri)
-        Toast.Info('OSB Manager', 'Code copied. Approve the device in your browser.')
+        Toast.Info('OSB Manager', 'Allow this computer in your browser.')
       }
     } catch (error) {
       Toast.Error('OSB Manager', error instanceof Error ? error.message : 'Authorization failed')

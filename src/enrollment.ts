@@ -167,6 +167,52 @@ export async function forgetComputerEnrollment(host: string, token: string): Pro
   if (saved?.token === token) await rm(computerFile(host), { force: true })
 }
 
+/** The one-time setup code the installer left for this manager (`setup --code`). */
+function setupCodeFile(host: string): string {
+  const key = createHash('sha256').update(normalizeHost(host)).digest('hex')
+  return join(enrollmentDirectory(), `setup-${key}.json`)
+}
+
+const SETUP_CODE = /^\d{6}$/
+/** Setup codes live 10 minutes on the manager; an older file is useless. */
+const SETUP_CODE_MAX_AGE_MS = 15 * 60 * 1000
+
+/**
+ * Takes the setup code the installer saved, at most once: the file is removed
+ * before the code is used, so two OpenCode processes cannot both spend it.
+ */
+export async function takeSetupCode(host: string): Promise<string | null> {
+  const file = setupCodeFile(host)
+  // Exclusive create is atomic on every platform (rename is not on Windows:
+  // two renames of one file can both succeed). Whoever creates the claim owns
+  // the code; a claim left by a crash goes stale with the code.
+  const claim = `${file}.claim`
+  try {
+    const info = await stat(claim)
+    if (Date.now() - info.mtimeMs > SETUP_CODE_MAX_AGE_MS) await rm(claim, { force: true })
+  } catch {
+    // No claim yet.
+  }
+  try {
+    await writeFile(claim, String(process.pid), { flag: 'wx', mode: 0o600 })
+  } catch {
+    return null
+  }
+  try {
+    const info = await stat(file)
+    const raw = await readFile(file, 'utf8')
+    await rm(file, { force: true })
+    if (Date.now() - info.mtimeMs > SETUP_CODE_MAX_AGE_MS) return null
+    const value = JSON.parse(raw) as { origin?: unknown; code?: unknown }
+    if (value.origin !== normalizeHost(host) || typeof value.code !== 'string') return null
+    return SETUP_CODE.test(value.code) ? value.code : null
+  } catch {
+    return null
+  } finally {
+    await rm(claim, { force: true })
+  }
+}
+
 export type LegacyEnrollment = Enrollment & { file: string; modified: number }
 
 /** Per-location enrollments for this manager left by plugin 0.2.110 and older. */
