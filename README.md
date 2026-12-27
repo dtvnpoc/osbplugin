@@ -19,7 +19,7 @@ npx --yes @thedtvn/osb-setup@latest --host https://manager.example.com --sync
 It installs the plugin release that matches the installer. For GitHub installation without the npm registry:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.119/thedtvn-osb-setup-0.2.119.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.120/thedtvn-osb-setup-0.2.120.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 The existing `npx github:dtvnpoc/osbplugin install --host ... --sync` command also works. For a direct script download (no npm dependency install):
@@ -38,7 +38,7 @@ of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 {
   "plugins": [
     {
-      "package": "github:dtvnpoc/osbplugin#v0.2.119",
+      "package": "github:dtvnpoc/osbplugin#v0.2.120",
       "options": {
         "host": "https://manager.example.com",
         "sync": true,
@@ -121,6 +121,20 @@ all its subagents, with no browser or editor open. Rules that deny still deny.
 The manager and the sandbox VS Code chat set and clear the flag
 (`sessions.autoApprove`). Requests from subagents are listed and answered under
 the session that opened them (`permissions.list`, `permissions.reply`).
+
+## Session export, import and move
+
+A whole OpenCode session export travels in pieces of at most 768 KiB, so any
+size fits through the socket (up to 256 MiB per session):
+- `transfer.export` runs OpenCode's own exporter;
+- `transfer.read` returns it piece by piece;
+- `transfer.write` collects an upload;
+- `transfer.import` hands the upload to OpenCode's own importer with the target
+  folder.
+
+The manager uses these for Export, Import, and moving a session to another
+computer (an export followed by an import). An unfinished transfer is dropped
+after 10 minutes, and at most 4 are kept at once.
 
 ## Remote control and GUI plugins
 

@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { ownServer } from './sync-auth.js'
 import { locateGuiManifest, readGuiBundle, type PluginSource } from './plugin-gui.js'
 import { AUTO_APPROVE_KEY, autoApproveOn, rootSession } from './auto-approve.js'
+import { transferHandlers } from './transfer.js'
 
 // Maps the manager's RPC allowlist onto the OpenCode V2 plugin context.
 // Every handler validates its own params and returns a compact, plain-JSON
@@ -1005,6 +1006,7 @@ async function apiRequest(params: Params) {
 }
 
 const handlers: Record<string, Handler> = {
+  ...transferHandlers,
   async 'api.request'(_ctx, params) {
     return apiRequest(params)
   },
