@@ -19,7 +19,7 @@ npx --yes @thedtvn/osb-setup@latest --host https://manager.example.com --sync
 It installs the plugin release that matches the installer. For GitHub installation without the npm registry:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.118/thedtvn-osb-setup-0.2.118.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.119/thedtvn-osb-setup-0.2.119.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 The existing `npx github:dtvnpoc/osbplugin install --host ... --sync` command also works. For a direct script download (no npm dependency install):
@@ -38,7 +38,7 @@ of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 {
   "plugins": [
     {
-      "package": "github:dtvnpoc/osbplugin#v0.2.118",
+      "package": "github:dtvnpoc/osbplugin#v0.2.119",
       "options": {
         "host": "https://manager.example.com",
         "sync": true,
@@ -112,6 +112,15 @@ To withdraw it, rerun the global install with `--sync --no-sync-auth`, then rest
 shared with another machine. Revoke it at the provider if needed.
 OpenCode's database and service password are never uploaded. Shared refresh
 tokens can cause sign-outs; remote MCP servers need matching names and URLs.
+
+## Auto-approve on the computer
+
+A session whose root has `osbAutoApprove: true` in its metadata gets every
+permission OpenCode would ask about allowed by the plugin, for the session and
+all its subagents, with no browser or editor open. Rules that deny still deny.
+The manager and the sandbox VS Code chat set and clear the flag
+(`sessions.autoApprove`). Requests from subagents are listed and answered under
+the session that opened them (`permissions.list`, `permissions.reply`).
 
 ## Remote control and GUI plugins
 

@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ownServer } from './sync-auth.js'
 import { locateGuiManifest, readGuiBundle, type PluginSource } from './plugin-gui.js'
+import { AUTO_APPROVE_KEY, autoApproveOn, rootSession } from './auto-approve.js'
 
 // Maps the manager's RPC allowlist onto the OpenCode V2 plugin context.
 // Every handler validates its own params and returns a compact, plain-JSON
@@ -122,8 +123,11 @@ export type RemoteMessage = {
 
 export type RemotePermission = {
   id: string
+  /** The session that asked: the open one or one of its subagents. */
+  sessionID: string
   action: string
   resources: string[]
+  message?: string
 }
 
 export type RemoteFormField = {
@@ -604,6 +608,59 @@ async function localRequest<T>(
   return response.status === 204 ? undefined : ((await response.json()) as T)
 }
 
+type PendingPermission = {
+  id: string
+  sessionID: string
+  action: string
+  resources: string[]
+  message?: string
+}
+
+/**
+ * Requests waiting in a session and in its subagents (at any depth). OpenCode
+ * files a subagent's request under the subagent's own session, so a list of
+ * the open session alone misses it and the subagent waits forever.
+ */
+export async function treePermissions(ctx: Context, id: string): Promise<RemotePermission[]> {
+  const project = (request: PendingPermission): RemotePermission => ({
+    id: request.id,
+    sessionID: request.sessionID,
+    action: request.action,
+    resources: request.resources.slice(0, 50),
+    ...(request.message ? { message: request.message.slice(0, 2000) } : {}),
+  })
+  let pending: PendingPermission[]
+  try {
+    const directory = await sessionDirectory(ctx, { sessionID: id }).catch(() => undefined)
+    pending =
+      (await localGet<{ data?: PendingPermission[] }>('/api/permission/request', directory)).data ??
+      []
+  } catch {
+    // Older servers: the open session only.
+    const own = await ctx.permission.list({ sessionID: id })
+    return own.map((request) => project(request as unknown as PendingPermission))
+  }
+  const parents = new Map<string, string | undefined>()
+  const inTree = async (session: string): Promise<boolean> => {
+    let current: string | undefined = session
+    for (let depth = 0; current && depth < 16; depth++) {
+      if (current === id) return true
+      if (!parents.has(current)) {
+        const info = await ctx.session.get({ sessionID: current }).catch(() => undefined)
+        parents.set(current, info?.parentID)
+      }
+      current = parents.get(current)
+    }
+    return false
+  }
+  const mine: RemotePermission[] = []
+  for (const request of pending.slice(0, 500)) {
+    if (typeof request?.id !== 'string' || typeof request.sessionID !== 'string') continue
+    if (await inTree(request.sessionID)) mine.push(project(request))
+  }
+  return mine
+}
+
 /** The folder a session runs in, by id (used by the events socket). */
 export async function sessionLocation(ctx: Context, id: string): Promise<string | undefined> {
   return sessionDirectory(ctx, { sessionID: id })
@@ -1054,7 +1111,36 @@ const handlers: Record<string, Handler> = {
 
   async 'sessions.get'(ctx, params) {
     const session = await ctx.session.get({ sessionID: sessionID(params) })
-    return describeSession(session)
+    const autoApprove = session.parentID
+      ? await rootSession((id) => ctx.session.get({ sessionID: id }), session.id)
+          .then(({ root }) => autoApproveOn(root))
+          .catch(() => false)
+      : autoApproveOn(session)
+    return { ...describeSession(session), autoApprove }
+  },
+
+  /** Server-side auto-approve for the whole session tree (see auto-approve.ts). */
+  async 'sessions.autoApprove'(ctx, params) {
+    const on = params.on
+    if (typeof on !== 'boolean') throw new Error('Invalid on')
+    const id = sessionID(params)
+    const { root } = await rootSession((sid) => ctx.session.get({ sessionID: sid }), id)
+    // OpenCode replaces the metadata object, so keep the other keys.
+    const metadata: Record<string, unknown> = { ...(root.metadata ?? {}) }
+    if (on) metadata[AUTO_APPROVE_KEY] = true
+    else delete metadata[AUTO_APPROVE_KEY]
+    await ctx.session.update({ sessionID: root.id, metadata: metadata as never })
+    let approved = 0
+    if (on) {
+      // What was already waiting gets the answer the hook would give now.
+      for (const request of await treePermissions(ctx, root.id)) {
+        await ctx.permission
+          .reply({ sessionID: request.sessionID, requestID: request.id, decision: 'once' })
+          .then(() => approved++)
+          .catch(() => undefined)
+      }
+    }
+    return { autoApprove: on, rootID: root.id, approved }
   },
 
   async 'sessions.create'(ctx, params) {
@@ -1522,12 +1608,7 @@ const handlers: Record<string, Handler> = {
   },
 
   async 'permissions.list'(ctx, params) {
-    const requests = await ctx.permission.list({ sessionID: sessionID(params) })
-    return requests.map((request): RemotePermission => ({
-      id: request.id,
-      action: request.action,
-      resources: request.resources,
-    }))
+    return treePermissions(ctx, sessionID(params))
   },
 
   async 'permissions.reply'(ctx, params) {
@@ -1535,11 +1616,13 @@ const handlers: Record<string, Handler> = {
     if (decision !== 'once' && decision !== 'always' && decision !== 'reject') {
       throw new Error('Invalid decision')
     }
-    await ctx.permission.reply({
-      sessionID: sessionID(params),
-      requestID: requiredText(params, 'requestID', ID_LENGTH),
-      decision,
-    })
+    const requestID = requiredText(params, 'requestID', ID_LENGTH)
+    const open = sessionID(params)
+    // A subagent's request is filed under the subagent's session.
+    const owner =
+      (await treePermissions(ctx, open).catch(() => [])).find((r) => r.id === requestID)
+        ?.sessionID ?? open
+    await ctx.permission.reply({ sessionID: owner, requestID, decision })
     return {}
   },
 

@@ -30,6 +30,7 @@ import { attachEventStream } from './event-stream.js'
 import { attachPty } from './pty.js'
 import { attachTunnel } from './tunnel.js'
 import { callOpenCode, localGet, sessionLocation } from './opencode-api.js'
+import { registerAutoApprove } from './auto-approve.js'
 import { EventsSocket, StatusFeed, STATUS_TYPES, followLocal, loadSnapshot } from './events.js'
 import { ManagerConnection, type AuthorizationPrompt, type ConnectionStatus } from './rpc.js'
 import {
@@ -753,6 +754,9 @@ export default Plugin.define({
       }
     }
 
+    // Server-side auto-approve works with or without a manager connection.
+    const autoApprove = await registerAutoApprove(ctx).catch(() => null)
+
     let emit: () => void = () => undefined
     const instance: Instance = { ctx, mcpTransform: null, emit: () => emit() }
 
@@ -798,6 +802,7 @@ export default Plugin.define({
         }
       }
       await instance.mcpTransform?.dispose()
+      await autoApprove?.dispose()
       await registration.dispose()
     }
   },
