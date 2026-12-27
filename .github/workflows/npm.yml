@@ -85,12 +85,13 @@ jobs:
         env:
           SPEC: ${{ steps.version.outputs.spec }}
         run: |
-          for _ in 1 2 3 4 5 6; do
-            if [ -n "$(npm view "$SPEC" version 2>/dev/null)" ]; then
+          # npm takes a few minutes to show a new version ("being processed").
+          for _ in $(seq 1 40); do
+            if [ -n "$(npm view "$SPEC" version --prefer-online 2>/dev/null)" ]; then
               echo "Published $SPEC"
               exit 0
             fi
-            sleep 10
+            sleep 15
           done
           echo "::error::$SPEC is not visible on npm yet"
           exit 1
