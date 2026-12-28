@@ -41,15 +41,19 @@ test('status feed coalesces per session and snapshots in full', async () => {
   feed.apply(ev('session.inbox.enqueued', { sessionID: 's2' }))
   feed.apply(ev('session.text.delta', { sessionID: 's2', delta: 'ignored' }))
   await new Promise((r) => setTimeout(r, 60))
-  assert.equal(frames.length, 2, 'one coalesced flush')
-  const byId = Object.fromEntries(frames[1].sessions.map((s: any) => [s.id, s]))
+  // s2 starting goes out at once (with s1's changes so far); the rest coalesces.
+  assert.equal(frames.length, 3, 'start flush plus one coalesced flush')
+  assert.equal(frames[1].sessions.find((s: any) => s.id === 's2').state, 'busy')
+  const byId = Object.fromEntries(
+    frames.slice(1).flatMap((f) => f.sessions).map((s: any) => [s.id, s]),
+  )
   assert.equal(byId.s1.state, 'idle')
   assert.equal(byId.s1.title, 'Hi')
   assert.equal(byId.s1.pending.permissions, 0)
   assert.deepEqual(byId.s2.pending, { permissions: 0, forms: 1, inbox: 1 })
   feed.apply(ev('session.deleted', { sessionID: 's2' }))
   feed.flush()
-  assert.deepEqual(frames[2].removed, ['s2'])
+  assert.deepEqual(frames.at(-1).removed, ['s2'])
   feed.stop()
 })
 
@@ -360,5 +364,16 @@ test('status feed counts asks so an answer and a new ask in one flush still show
   assert.equal(frames.length, 2)
   assert.equal(frames[1].sessions[0].pending.forms, 1, 'same count as before')
   assert.deepEqual(frames[1].sessions[0].asked, { permissions: 0, forms: 2 })
+  feed.stop()
+})
+
+test('status feed sends a run start at once so short runs are seen', async () => {
+  const frames: any[] = []
+  const feed = new StatusFeed((frame) => frames.push(frame), 50)
+  const ev = (type: string, data: Record<string, unknown>): LocalEvent => ({ type, data })
+  feed.apply(ev('session.execution.started', { sessionID: 's' }))
+  feed.apply(ev('session.execution.succeeded', { sessionID: 's' }))
+  await new Promise((r) => setTimeout(r, 80))
+  assert.deepEqual(frames.map((f) => f.sessions[0].state), ['busy', 'idle'])
   feed.stop()
 })

@@ -297,6 +297,7 @@ export class StatusFeed {
     }
     const session = this.entry(id, event.type !== 'session.created')
     this.removed.delete(id)
+    const wasBusy = session.state === 'busy'
     switch (event.type) {
       case 'session.execution.started':
         session.state = 'busy'
@@ -361,7 +362,10 @@ export class StatusFeed {
     }
     session.updated = event.created ?? Date.now()
     this.dirty.add(id)
-    this.schedule()
+    // A run that starts and ends within one flush would never look busy to the
+    // manager (no "done" for short replies): the start goes out at once.
+    if (!wasBusy && session.state === 'busy') this.flush()
+    else this.schedule()
   }
 
   private schedule(): void {
@@ -373,9 +377,11 @@ export class StatusFeed {
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
     if (!this.dirty.size && !this.removed.size) return
+    // Copies: the frame may be read after later events change the live entries.
     const sessions = [...this.dirty]
       .map((id) => this.sessions.get(id))
       .filter((s): s is SessionStatus => !!s)
+      .map((s) => structuredClone(s))
     this.dirty.clear()
     const removed = [...this.removed]
     this.removed.clear()
