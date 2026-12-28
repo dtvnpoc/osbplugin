@@ -184,8 +184,12 @@ export type SessionStatus = {
   id: string
   directory?: string
   title?: string
+  /** The parent session when this one is a subagent; lets the manager tell when a whole tree is done. */
+  parent?: string
   state: 'busy' | 'idle' | 'failed' | 'interrupted'
   pending: { permissions: number; forms: number; inbox: number }
+  /** Requests ever asked here; a new one shows even when an answer and a new ask share a flush. */
+  asked?: { permissions: number; forms: number }
   updated: number
 }
 
@@ -222,15 +226,30 @@ export class StatusFeed {
   constructor(
     private readonly send: (frame: StatusFrame) => void,
     private readonly interval = 250,
+    /** Finds the parent of a session first seen without its `session.created` event. */
+    private readonly parentOf?: (id: string) => Promise<string | undefined>,
   ) {}
 
-  private entry(id: string): SessionStatus {
+  private entry(id: string, lookup = true): SessionStatus {
     let session = this.sessions.get(id)
     if (!session) {
       session = { id, state: 'idle', pending: { permissions: 0, forms: 0, inbox: 0 }, updated: 0 }
       this.sessions.set(id, session)
+      if (lookup) this.lookupParent(session)
     }
     return session
+  }
+
+  private lookupParent(session: SessionStatus): void {
+    if (!this.parentOf) return
+    void this.parentOf(session.id)
+      .then((parent) => {
+        if (!parent || this.sessions.get(session.id) !== session || session.parent === parent) return
+        session.parent = parent
+        this.dirty.add(session.id)
+        this.schedule()
+      })
+      .catch(() => undefined)
   }
 
   /** Replaces everything with a fresh snapshot and sends it in full. */
@@ -258,6 +277,11 @@ export class StatusFeed {
     entry.pending.forms = this.forms.get(session)?.size ?? 0
   }
 
+  private ask(session: SessionStatus, kind: 'permissions' | 'forms'): void {
+    session.asked ??= { permissions: 0, forms: 0 }
+    session.asked[kind] += 1
+  }
+
   apply(event: LocalEvent): void {
     const id = sessionOf(event)
     if (!id) return
@@ -271,7 +295,7 @@ export class StatusFeed {
       this.schedule()
       return
     }
-    const session = this.entry(id)
+    const session = this.entry(id, event.type !== 'session.created')
     this.removed.delete(id)
     switch (event.type) {
       case 'session.execution.started':
@@ -297,13 +321,17 @@ export class StatusFeed {
         const location = data.location as { directory?: unknown } | undefined
         if (typeof location?.directory === 'string') session.directory = location.directory
         if (typeof data.title === 'string') session.title = data.title
+        if (typeof data.parentID === 'string') session.parent = data.parentID
         break
       }
       case 'session.renamed':
         if (typeof data.title === 'string') session.title = data.title
         break
       case 'permission.asked':
-        if (typeof data.id === 'string') this.track(this.permissions, id, data.id, true)
+        if (typeof data.id === 'string') {
+          this.track(this.permissions, id, data.id, true)
+          this.ask(session, 'permissions')
+        }
         break
       case 'permission.replied':
         if (typeof data.requestID === 'string')
@@ -311,7 +339,10 @@ export class StatusFeed {
         break
       case 'form.created': {
         const form = data.form as { id?: unknown } | undefined
-        if (typeof form?.id === 'string') this.track(this.forms, id, form.id, true)
+        if (typeof form?.id === 'string') {
+          this.track(this.forms, id, form.id, true)
+          this.ask(session, 'forms')
+        }
         break
       }
       case 'form.replied':

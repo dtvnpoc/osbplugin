@@ -332,3 +332,33 @@ test('fs RPCs stay inside the session folder; attachments are bounded', async (t
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('status feed reports subagent parents from creation or a lookup', async () => {
+  const frames: any[] = []
+  const feed = new StatusFeed((frame) => frames.push(frame), 10, async (id) =>
+    id === 'child2' ? 'root' : undefined,
+  )
+  const ev = (type: string, data: Record<string, unknown>): LocalEvent => ({ type, data })
+  feed.apply(ev('session.created', { sessionID: 'child1', parentID: 'root', location: {} }))
+  feed.apply(ev('session.execution.started', { sessionID: 'child2' }))
+  await new Promise((r) => setTimeout(r, 40))
+  const seen = Object.fromEntries(frames.flatMap((f) => f.sessions).map((s: any) => [s.id, s]))
+  assert.equal(seen.child1.parent, 'root')
+  assert.equal(seen.child2.parent, 'root')
+  feed.stop()
+})
+
+test('status feed counts asks so an answer and a new ask in one flush still show', async () => {
+  const frames: any[] = []
+  const feed = new StatusFeed((frame) => frames.push(frame), 10)
+  const ev = (type: string, data: Record<string, unknown>): LocalEvent => ({ type, data })
+  feed.apply(ev('form.created', { form: { id: 'f1', sessionID: 's' } }))
+  await new Promise((r) => setTimeout(r, 30))
+  feed.apply(ev('form.replied', { id: 'f1', sessionID: 's' }))
+  feed.apply(ev('form.created', { form: { id: 'f2', sessionID: 's' } }))
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(frames.length, 2)
+  assert.equal(frames[1].sessions[0].pending.forms, 1, 'same count as before')
+  assert.deepEqual(frames[1].sessions[0].asked, { permissions: 0, forms: 2 })
+  feed.stop()
+})

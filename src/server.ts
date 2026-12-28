@@ -347,9 +347,14 @@ class Computer {
     }
     // Changes made while the stream was closed were missed; report one on every (re)open.
     void followLocal(CATALOG_TYPES, catalogChanged, abort.signal, catalogChanged)
-    const feed = new StatusFeed((frame) => {
-      if (this.socket === current) current.send(frame)
-    })
+    const feed = new StatusFeed(
+      (frame) => {
+        if (this.socket === current) current.send(frame)
+      },
+      undefined,
+      (id) =>
+        this.ctx.session.get({ sessionID: id }).then((session) => session.parentID ?? undefined),
+    )
     const events = new EventsSocket(
       websocketUrl(enrollment.host, '/ws/client/events'),
       () => ({ Authorization: `Bearer ${enrollment.token}`, 'x-osb-plugin': PLUGIN_VERSION }),
