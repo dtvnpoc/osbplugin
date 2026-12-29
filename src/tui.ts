@@ -1,5 +1,6 @@
 import { Plugin } from '@opencode/plugin/tui'
 import { ManagerConnection, type AuthorizationPrompt, type ConnectionStatus } from './rpc.js'
+import { copyToClipboard, openInBrowser } from './open-url.js'
 
 function formatPrompt(prompt: AuthorizationPrompt): string {
   const minutes = Math.max(1, Math.ceil((prompt.expiresAt - Date.now()) / 60_000))
@@ -72,10 +73,7 @@ export default Plugin.define({
               }
             : ((await manager.authorize({})) as AuthorizationPrompt)
 
-        await context.ui.dialog.alert({
-          title: 'Authorize OpenCode',
-          message: formatPrompt(prompt),
-        })
+        await showPrompt(prompt)
       } catch (error) {
         context.ui.toast.show({
           title: 'OSB Manager',
@@ -84,6 +82,48 @@ export default Plugin.define({
         })
       } finally {
         prompting = false
+      }
+    }
+
+    /** The link and code, with buttons to open the link in a browser or copy it. */
+    async function showPrompt(prompt: AuthorizationPrompt): Promise<void> {
+      const minutes = Math.max(1, Math.ceil((prompt.expiresAt - Date.now()) / 60_000))
+      for (;;) {
+        const choice = await context.ui.dialog.select<'open' | 'copy' | 'done'>({
+          title: `Authorize OpenCode · code ${prompt.userCode}`,
+          options: [
+            { title: 'Open in browser', value: 'open', description: prompt.verificationUri },
+            { title: 'Copy link', value: 'copy', description: 'For a browser on another device' },
+            {
+              title: 'Done',
+              value: 'done',
+              description: `Choose Allow if the page shows ${prompt.userCode}. Expires in about ${minutes} min.`,
+            },
+          ],
+        })
+        if (choice === 'open') {
+          const opened = await openInBrowser(prompt.verificationUri)
+          context.ui.toast.show({
+            title: 'OSB Manager',
+            message: opened
+              ? `Opened in your browser. Choose Allow if it shows ${prompt.userCode}.`
+              : 'No browser on this machine (SSH?). Use Copy link.',
+            variant: opened ? 'info' : 'warning',
+          })
+          if (opened) return
+        } else if (choice === 'copy') {
+          const copied = copyToClipboard(prompt.verificationUri)
+          context.ui.toast.show({
+            title: 'OSB Manager',
+            message: copied ? 'Link copied' : prompt.verificationUri,
+            variant: copied ? 'success' : 'info',
+          })
+          if (copied) return
+        } else {
+          // Escape or Done: the link stays in a plain dialog for manual copying.
+          if (choice === undefined) await context.ui.dialog.alert({ title: 'Authorize OpenCode', message: formatPrompt(prompt) })
+          return
+        }
       }
     }
 

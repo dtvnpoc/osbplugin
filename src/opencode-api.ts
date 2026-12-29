@@ -1596,7 +1596,9 @@ const handlers: Record<string, Handler> = {
   },
 
   async 'sessions.abort'(ctx, params) {
-    await ctx.session.interrupt({ sessionID: sessionID(params) })
+    if (params.resume !== undefined && typeof params.resume !== 'boolean') throw new Error('Invalid resume')
+    // resume: stop the current step, then go on with pending steering messages.
+    await ctx.session.interrupt({ sessionID: sessionID(params), resume: params.resume === true })
     return {}
   },
 
