@@ -5,6 +5,7 @@ import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { parseRuntimeMcp } from './access.js'
+import { mergeConfig, rewriteConfig } from './config-merge.js'
 import { enrollmentDirectory, normalizeHost, type Enrollment } from './enrollment.js'
 import { applyCredentials, type CredentialRecord, type Credential } from './sync-auth.js'
 
@@ -28,7 +29,14 @@ export type ManagedSnapshot = {
   /** MCP state for this computer by server name; see access.ts. */
   mcp?: unknown
 }
-type FileRecord = { manifest: string; local: string; skill?: string; runtimeMcp?: true }
+type FileRecord = {
+  manifest: string
+  local: string
+  skill?: string
+  runtimeMcp?: true
+  /** Main configs: the cloud copy last merged in (JSON), for removals. */
+  cloud?: string
+}
 type RuntimeServers = { servers: Record<string, unknown>; timeout?: Record<string, unknown> }
 export type ApplyOptions = {
   /** Receives synced MCP servers kept out of the config file. Returns whether they changed. */
@@ -299,8 +307,52 @@ function emptyConfig(path: string, data: Buffer) {
     return false
   }
 }
-function target(path: string, incoming: Buffer, old: Buffer | null) {
+function withoutRuntimeServers(merged: Record<string, unknown>, cloud: Record<string, unknown>) {
+  const mcp = merged.mcp
+  const synced = isObject(cloud.mcp) && isObject(cloud.mcp.servers) ? cloud.mcp.servers : {}
+  if (!isObject(mcp) || !isObject(mcp.servers)) return
+  for (const [name, server] of Object.entries(mcp.servers))
+    if (name in synced && JSON.stringify(server) === JSON.stringify(synced[name])) delete mcp.servers[name]
+  if (!Object.keys(mcp.servers).length) delete mcp.servers
+  if (!Object.keys(mcp).length) delete merged.mcp
+}
+/** The cloud config as merged (bridge entries dropped), stored to detect removals next time. */
+function cloudCopy(path: string, incoming: Buffer): string | undefined {
+  if (!config(path)) return undefined
+  try {
+    const value = parseObject(incoming)
+    if (Array.isArray(value.plugins)) value.plugins = value.plugins.filter((p) => !bridge(p))
+    return JSON.stringify(value)
+  } catch {
+    return undefined
+  }
+}
+/**
+ * The file to write: for a main config, the local file with the cloud's keys
+ * merged on top (config-merge.ts); other files are replaced.
+ */
+function target(
+  path: string,
+  incoming: Buffer,
+  old: Buffer | null,
+  previous?: string,
+  merge = true,
+  runtimeMcp = false,
+) {
   if (!config(path)) return incoming
+  if (old && merge) {
+    try {
+      const local = parseObject(old)
+      const cloud = JSON.parse(cloudCopy(path, incoming) ?? '') as Record<string, unknown>
+      const before = previous ? (JSON.parse(previous) as Record<string, unknown>) : undefined
+      const merged = mergeConfig(local as never, cloud as never, before as never) as Record<string, unknown>
+      // Synced servers run from the plugin: the file keeps only the ones this computer overrides or adds.
+      if (runtimeMcp) withoutRuntimeServers(merged, cloud)
+      return Buffer.from(rewriteConfig(old.toString(), merged as never))
+    } catch {
+      // An unreadable local file is replaced, as before.
+    }
+  }
   const next = parseObject(incoming),
     existing = old ? parseObject(old) : {}
   const bridges = Array.isArray(existing.plugins) ? existing.plugins.filter(bridge) : []
@@ -418,7 +470,8 @@ async function replace(path: string, old: Buffer | null, data: Buffer | null) {
 export async function writeManagedFile(root: string, path: string, content: string) {
   if (!safePath(path)) throw new Error('unsafe path')
   const old = await safeRead(join(root, path))
-  await replace(join(root, path), old, target(path, Buffer.from(content), old))
+  // Saved from the editor for this computer: the file as written, not a merge.
+  await replace(join(root, path), old, target(path, Buffer.from(content), old, undefined, false))
 }
 async function download(enrollment: Enrollment, file: FileEntry) {
   try {
@@ -611,10 +664,15 @@ export function applyManagedSettings(
           if (old && rec?.manifest === f.sha256 && rec.local === local && !migrate) continue
           const downloaded = await download(enrollment, f)
           const { incoming, mcp } = await runtime(localPath, downloaded)
-          const next = target(localPath, incoming, old)
+          // Before the first merge, servers equal to the cloud's (now runtime) count as synced.
+          const next = mcp
+            ? target(localPath, downloaded, old, rec?.cloud, true, true)
+            : target(localPath, incoming, old, rec?.cloud)
           const nextHash = semantic(localPath, next)
           if (
             old &&
+            // Main configs merge key by key: local keys stay, so no conflict to review.
+            !config(localPath) &&
             local !== nextHash &&
             // A file already matching the shared copy, servers included, is not a local edit.
             (!mcp || local !== semantic(localPath, target(localPath, downloaded, old))) &&
@@ -637,6 +695,7 @@ export function applyManagedSettings(
             local: nextHash,
             skill: f.skill,
             ...(mcp ? { runtimeMcp: true as const } : {}),
+            ...(config(localPath) ? { cloud: cloudCopy(localPath, downloaded) } : {}),
           }
         } catch (e) {
           result.error =

@@ -41,7 +41,7 @@ If OpenCode is already open, it picks up the config change by itself (use
 Each GitHub release has the same installer as a tarball:
 
 ```sh
-npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.125/thedtvn-osb-setup-0.2.125.tgz -- setup-osb --host https://manager.example.com --sync
+npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.126/thedtvn-osb-setup-0.2.125.tgz -- setup-osb --host https://manager.example.com --sync
 ```
 
 See the [plugin README](https://github.com/dtvnpoc/osbplugin#readme) for

@@ -44,6 +44,7 @@ import {
 } from './settings.js'
 import { authOptedIn, ownServer, pullCredentials } from './sync-auth.js'
 import { PLUGIN_VERSION } from './version.js'
+import { NetworkCalls, registerNetworkTools } from './network.js'
 
 export { PLUGIN_VERSION }
 
@@ -324,6 +325,7 @@ class Computer {
   }
 
   private stopLive(): void {
+    this.network.closed()
     this.live?.abort.abort()
     this.live?.feed.stop()
     this.live?.events.close()
@@ -391,6 +393,17 @@ class Computer {
 
   private send(value: unknown): void {
     this.socket?.send(value)
+  }
+
+  /** Agent network calls (network.ts), relayed by the manager over this socket. */
+  readonly network = new NetworkCalls((frame) => {
+    if (!this.socket) return false
+    this.socket.send(frame)
+    return true
+  })
+
+  get connected(): boolean {
+    return this.socket !== null
   }
 
   /** Reports synced runtime MCP servers as part of the main config they came from. */
@@ -603,6 +616,8 @@ class Computer {
           frame,
           live.abort.signal,
         )
+      } else if (frame.type === 'network.reply') {
+        this.network.reply(frame)
       } else if (frame.type === 'settings') {
         void this.handleSettings(frame as unknown as ManagedSnapshot, enrollment, current, syncAuth)
       } else if (
@@ -765,6 +780,7 @@ export default Plugin.define({
     let emit: () => void = () => undefined
     const instance: Instance = { ctx, mcpTransform: null, emit: () => emit() }
 
+    let networkTools: { dispose(): Promise<void> } | null = null
     const registration = await ctx.rpc.register(ManagerConnection, {
       status: async () =>
         computer
@@ -793,6 +809,10 @@ export default Plugin.define({
         await computer.mcpAccess.load()
       }
       if (computer.mcpAccess) instance.mcpTransform = await computer.mcpAccess.register(ctx)
+      const linked = computer
+      networkTools = await registerNetworkTools(ctx, () =>
+        linked.connected ? linked.network.call : null,
+      ).catch(() => null)
       computer.instances.add(instance)
       await computer.start()
     }
@@ -807,6 +827,7 @@ export default Plugin.define({
         }
       }
       await instance.mcpTransform?.dispose()
+      await networkTools?.dispose()
       await autoApprove?.dispose()
       await registration.dispose()
     }

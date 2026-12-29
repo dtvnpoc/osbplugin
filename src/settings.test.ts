@@ -1,3 +1,4 @@
+import { parse } from 'jsonc-parser'
 ﻿import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, symlink, writeFile, mkdir, link } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -202,20 +203,13 @@ test('canonical main config uses the existing local JSONC filename', async () =>
       patterns: ['opencode.json', 'opencode.jsonc'],
       files: [fileEntry('opencode.json', bytes)],
     }
-    const result = await applyManagedSettings(ctx, config, frame, enrollment, false)
-    assert.equal(result.error, null)
-    assert.equal(result.conflicts[0].path, 'opencode.jsonc')
-    assert.equal(result.conflicts[0].sha256, digest(old))
-    const applied = await applyManagedSettings(
-      ctx,
-      config,
-      { ...frame, force: result.conflicts },
-      enrollment,
-      false,
-    )
+    // Merged key by key: no review needed, the local comment stays.
+    const applied = await applyManagedSettings(ctx, config, frame, enrollment, false)
     assert.equal(applied.error, null)
     assert.deepEqual(applied.conflicts, [])
-    const saved = JSON.parse(await readFile(jsonc, 'utf8'))
+    const text = await readFile(jsonc, 'utf8')
+    assert.match(text, /\/\/ local comment/)
+    const saved = parse(text)
     assert.equal(saved.model, 'test/new')
     assert.equal(saved.plugins[1].package, 'osbplugin')
     await assert.rejects(readFile(join(config, 'opencode.json')), { code: 'ENOENT' })
@@ -337,34 +331,22 @@ test('synced MCP servers stay out of the config file and are added at runtime', 
     assert.deepEqual(again, { error: null, conflicts: [] })
     assert.equal(mcpReloads, 1)
 
-    // A local edit conflicts. The conflict and the reviewed digest use the file as the
-    // manager reads it, runtime servers included, so "Use manager copy" can resolve it.
-    await writeFile(join(config, 'opencode.json'), JSON.stringify({ model: 'edited' }))
-    const viewed = { ...options, view }
+    // Main configs merge key by key, cloud first: a local edit to a synced key is
+    // replaced without review, while a key only this computer has stays.
+    await writeFile(join(config, 'opencode.json'), JSON.stringify({ model: 'edited', theme: 'mine' }))
     const edited = await applyManagedSettings(
       ctx,
       config,
       { ...frame, revision: 3, force: [] },
       enrollment,
       false,
-      viewed,
+      { ...options, view },
     )
-    assert.equal(edited.conflicts.length, 1)
-    const [reviewed] = (await readPaths(config, ['opencode.json'], view)).files
-    assert.equal(edited.conflicts[0].sha256, reviewed.sha256)
-    const resolved = await applyManagedSettings(
-      ctx,
-      config,
-      { ...frame, revision: 4, force: [{ path: 'opencode.json', sha256: reviewed.sha256 }] },
-      enrollment,
-      false,
-      viewed,
-    )
-    assert.deepEqual(resolved, { error: null, conflicts: [] })
-    assert.equal(
-      JSON.parse(await readFile(join(config, 'opencode.json'), 'utf8')).model,
-      'test/model',
-    )
+    assert.deepEqual(edited, { error: null, conflicts: [] })
+    const merged = JSON.parse(await readFile(join(config, 'opencode.json'), 'utf8'))
+    assert.equal(merged.model, 'test/model')
+    assert.equal(merged.theme, 'mine')
+    assert.equal(merged.mcp?.servers, undefined, 'synced servers stay runtime-only')
     // Rewriting the file reloads every domain, MCP included.
     assert.equal(mcpReloads, 2)
 
