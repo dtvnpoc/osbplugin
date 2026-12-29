@@ -7,6 +7,8 @@ import { ownServer } from './sync-auth.js'
 import { locateGuiManifest, readGuiBundle, type PluginSource } from './plugin-gui.js'
 import { AUTO_APPROVE_KEY, autoApproveOn, rootSession } from './auto-approve.js'
 import { transferHandlers } from './transfer.js'
+import { isOsbPlugin, outdatedTargets, selfUpdate } from './plugin-update.js'
+import { PLUGIN_VERSION } from './version.js'
 
 // Maps the manager's RPC allowlist onto the OpenCode V2 plugin context.
 // Every handler validates its own params and returns a compact, plain-JSON
@@ -588,10 +590,15 @@ export async function localGet<T>(path: string, directory?: string): Promise<T> 
   return response.json() as Promise<T>
 }
 
+/** OpenCode's plugin update check (not in the plugin context): global package plugins. */
+async function pluginCheck(): Promise<{ data: Parameters<typeof outdatedTargets>[0] }> {
+  return (await localRequest<{ data: Parameters<typeof outdatedTargets>[0] }>('POST', '/api/plugin/check', { body: {}, timeout: 60_000 })) ?? { data: [] }
+}
+
 async function localRequest<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
-  options: { directory?: string; body?: unknown } = {},
+  options: { directory?: string; body?: unknown; timeout?: number } = {},
 ): Promise<T | undefined> {
   const { origin, password } = await ownServer()
   const response = await fetch(origin + path, {
@@ -603,7 +610,7 @@ async function localRequest<T>(
     },
     ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
     redirect: 'error',
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(options.timeout ?? 15000),
   })
   if (!response.ok) throw new Error(`Local OpenCode request failed (${response.status})`)
   return response.status === 204 ? undefined : ((await response.json()) as T)
@@ -1722,6 +1729,34 @@ const handlers: Record<string, Handler> = {
         status: plugin.state.status,
         ...(plugin.state.status === 'failed' ? { error: plugin.state.error } : {}),
       }))
+  },
+
+  /** Which plugins have updates: OpenCode's check, plus this plugin's release tag. */
+  async 'plugins.check'() {
+    const checked = await pluginCheck()
+    return {
+      version: PLUGIN_VERSION,
+      outdated: outdatedTargets(checked.data, isOsbPlugin),
+    }
+  },
+
+  /**
+   * Updates what plugins.check found (`targets`), and moves this plugin to
+   * `tag` when it is newer. OpenCode reloads both without a restart.
+   */
+  async 'plugins.update'(_ctx, params) {
+    const targets = Array.isArray(params.targets) ? params.targets : []
+    if (targets.length > 50 || targets.some((t) => typeof t !== 'string' || t.length > 512))
+      throw new Error('Invalid targets')
+    const tag = optionalText(params, 'tag', 32)
+    if (tag !== undefined && !/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('Invalid tag')
+    // Only what OpenCode itself reports as outdated; never an arbitrary new source.
+    const checked = await pluginCheck()
+    const allowed = new Set(outdatedTargets(checked.data, isOsbPlugin))
+    const update = (targets as string[]).filter((t) => allowed.has(t))
+    if (update.length) await localRequest('POST', '/api/plugin/update', { body: { targets: update }, timeout: 170_000 })
+    const self = tag ? await selfUpdate(tag) : []
+    return { updated: update, self: self.map(({ from, to }) => ({ from, to })) }
   },
 
   async 'plugins.gui'(ctx, params) {

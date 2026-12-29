@@ -1,6 +1,6 @@
 {
   "name": "@thedtvn/osb-setup",
-  "version": "0.2.123",
+  "version": "0.2.124",
   "description": "Connect a computer running OpenCode to OSB Manager: installs and configures the osbplugin plugin",
   "keywords": [
     "opencode",
