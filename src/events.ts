@@ -28,6 +28,7 @@ const STATUS_TYPES = [
   'session.execution.interrupted',
   'session.created',
   'session.renamed',
+  'session.updated',
   'session.deleted',
   'permission.asked',
   'permission.replied',
@@ -286,6 +287,17 @@ export class StatusFeed {
     const id = sessionOf(event)
     if (!id) return
     const data = event.data ?? {}
+    if (event.type === 'session.updated') {
+      // Only a title change (e.g. the automatic title) of a session already known.
+      const session = this.sessions.get(id)
+      const title = (data.info as { title?: unknown } | undefined)?.title
+      if (session && typeof title === 'string' && title && title !== session.title) {
+        session.title = title
+        this.dirty.add(id)
+        this.schedule()
+      }
+      return
+    }
     if (event.type === 'session.deleted') {
       this.sessions.delete(id)
       this.permissions.delete(id)

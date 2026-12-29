@@ -377,3 +377,16 @@ test('status feed sends a run start at once so short runs are seen', async () =>
   assert.deepEqual(frames.map((f) => f.sessions[0].state), ['busy', 'idle'])
   feed.stop()
 })
+
+test('automatic titles reach known sessions only', async () => {
+  const frames: any[] = []
+  const feed = new StatusFeed((frame) => frames.push(frame), 10)
+  feed.reset({ active: { s1: { type: 'running' } }, permissions: [], forms: [] })
+  const ev = (type: string, data: Record<string, unknown>): LocalEvent => ({ type, data })
+  feed.apply(ev('session.updated', { sessionID: 's1', info: { id: 's1', title: 'Fix the login bug' } }))
+  feed.apply(ev('session.updated', { sessionID: 'other', info: { id: 'other', title: 'Not tracked' } }))
+  await new Promise((r) => setTimeout(r, 40))
+  const sent = frames.slice(1).flatMap((f) => f.sessions)
+  assert.equal(sent.find((s: any) => s.id === 's1')?.title, 'Fix the login bug')
+  assert.ok(!sent.some((s: any) => s.id === 'other'))
+})
