@@ -122,6 +122,38 @@ test('followLocal reconnects, reports reopen and sends repeated types', async ()
   assert.equal(urls[0], '/api/event?types=session.idle&types=session.status')
 })
 
+test('followLocal drops event types this OpenCode does not have', async () => {
+  const urls: string[] = []
+  const server = createServer((req, res) => {
+    urls.push(req.url ?? '')
+    if ((req.url ?? '').includes('types=session.updated')) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      return res.end('{"_tag":"InvalidRequestError","message":"Expected \\"session.idle\\" | ... (40 more chars)"}')
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: {"type":"session.idle","data":{"sessionID":"s1"}}\n\n')
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  const address = server.address()
+  assert(address && typeof address !== 'string')
+  const abort = new AbortController()
+  const events: string[] = []
+  await followLocal(
+    ['session.idle', 'session.updated'],
+    (e) => {
+      events.push(String(e.data?.sessionID))
+      abort.abort()
+    },
+    abort.signal,
+    () => {},
+    async () => ({ origin: `http://127.0.0.1:${address.port}`, password: 'p' }),
+  )
+  server.closeAllConnections()
+  await new Promise<void>((r) => server.close(() => r()))
+  assert.deepEqual(events, ['s1'])
+  assert.equal(urls.at(-1), '/api/event?types=session.idle')
+})
+
 test('fs RPCs stay inside the session folder; attachments are bounded', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'osb-fs-'))
   const previous = process.env.XDG_STATE_HOME

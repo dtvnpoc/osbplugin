@@ -136,6 +136,38 @@ export class SseParser {
 }
 
 /**
+ * The types this OpenCode accepts, asked one by one: a version without one of
+ * them (2.7 dropped `session.updated`) rejects the whole stream with a 400
+ * whose list of valid types is cut short.
+ */
+async function acceptedTypes(origin: string, password: string, types: string[], signal: AbortSignal): Promise<string[]> {
+  const checks = await Promise.all(
+    types.map(async (type) => {
+      const abort = new AbortController()
+      const stop = () => abort.abort()
+      signal.addEventListener('abort', stop, { once: true })
+      try {
+        const response = await fetch(`${origin}/api/event?types=${encodeURIComponent(type)}`, {
+          headers: {
+            Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
+            Accept: 'text/event-stream',
+          },
+          redirect: 'error',
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]),
+        })
+        return response.status === 400 ? null : type
+      } catch {
+        return type
+      } finally {
+        signal.removeEventListener('abort', stop)
+        abort.abort()
+      }
+    }),
+  )
+  return checks.filter((type): type is string => type !== null)
+}
+
+/**
  * Follows the local event stream until `signal` aborts, reconnecting with
  * backoff. `onOpen` runs on every (re)connect, so callers can resync.
  */
@@ -149,10 +181,12 @@ export async function followLocal(
 ): Promise<void> {
   let delay = 500
   let opened = false
+  let wanted = types
+  let probed = false
   while (!signal.aborted) {
     try {
       const { origin, password } = await server()
-      const query = new URLSearchParams(types.map((type) => ['types', type]))
+      const query = new URLSearchParams(wanted.map((type) => ['types', type]))
       const response = await fetch(`${origin}/api/event?${query}`, {
         headers: {
           Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
@@ -161,6 +195,15 @@ export async function followLocal(
         redirect: 'error',
         signal,
       })
+      if (response.status === 400 && !probed) {
+        probed = true
+        await response.body?.cancel().catch(() => undefined)
+        const kept = await acceptedTypes(origin, password, wanted, signal)
+        if (kept.length && kept.length < wanted.length) {
+          wanted = kept
+          continue
+        }
+      }
       if (!response.ok || !response.body) throw new Error(`event stream ${response.status}`)
       onOpen(opened)
       opened = true
