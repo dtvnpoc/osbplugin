@@ -8,8 +8,10 @@ import { basename, dirname, join, resolve } from 'node:path'
 import manifest from '../package.json' with { type: 'json' }
 
 // OpenCode installs plugins from npm specs or git specs like this one.
-// Pin the release tag: OpenCode caches git specs, so a moving #main never upgrades.
-const DEFAULT_PACKAGE = `github:dtvnpoc/osbplugin#v${manifest.version}`
+// Follows the main branch, not a release tag: OpenCode's plugin check reports a
+// branch spec as outdated and its plugin update moves it (the manager's Plugin
+// updates do this on a schedule), so computers never stay on an old version.
+const DEFAULT_PACKAGE = 'github:dtvnpoc/osbplugin#main'
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 function usage() {

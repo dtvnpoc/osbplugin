@@ -7,7 +7,7 @@ import { ownServer } from './sync-auth.js'
 import { locateGuiManifest, readGuiBundle, type PluginSource } from './plugin-gui.js'
 import { AUTO_APPROVE_KEY, autoApproveOn, rootSession } from './auto-approve.js'
 import { transferHandlers } from './transfer.js'
-import { isOsbPlugin, outdatedTargets, selfUpdate } from './plugin-update.js'
+import { isPinnedOsbPlugin, outdatedTargets, selfUpdate } from './plugin-update.js'
 import { PLUGIN_VERSION } from './version.js'
 
 // Maps the manager's RPC allowlist onto the OpenCode V2 plugin context.
@@ -1736,7 +1736,7 @@ const handlers: Record<string, Handler> = {
     const checked = await pluginCheck()
     return {
       version: PLUGIN_VERSION,
-      outdated: outdatedTargets(checked.data, isOsbPlugin),
+      outdated: outdatedTargets(checked.data, isPinnedOsbPlugin),
     }
   },
 
@@ -1752,7 +1752,7 @@ const handlers: Record<string, Handler> = {
     if (tag !== undefined && !/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('Invalid tag')
     // Only what OpenCode itself reports as outdated; never an arbitrary new source.
     const checked = await pluginCheck()
-    const allowed = new Set(outdatedTargets(checked.data, isOsbPlugin))
+    const allowed = new Set(outdatedTargets(checked.data, isPinnedOsbPlugin))
     const update = (targets as string[]).filter((t) => allowed.has(t))
     if (update.length) await localRequest('POST', '/api/plugin/update', { body: { targets: update }, timeout: 170_000 })
     const self = tag ? await selfUpdate(tag) : []

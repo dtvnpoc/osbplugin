@@ -3,7 +3,7 @@ import test from 'node:test'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { compareVersions, isOsbPlugin, outdatedTargets, retag, retagConfig, selfUpdate } from './plugin-update.js'
+import { compareVersions, isOsbPlugin, isPinnedOsbPlugin, outdatedTargets, retag, retagConfig, selfUpdate } from './plugin-update.js'
 
 test('only newer pinned osbplugin releases are retagged', () => {
   assert.equal(retag('github:dtvnpoc/osbplugin#v0.2.120', 'v0.2.123'), 'github:dtvnpoc/osbplugin#v0.2.123')
@@ -50,4 +50,7 @@ test('outdated list skips this plugin and non-packages', () => {
     { source: { type: 'local', path: '/x' }, state: { status: 'active' } },
   ]
   assert.deepEqual(outdatedTargets(list, isOsbPlugin), ['github:dtvnpoc/wakacode#main'])
+  // On a branch this plugin updates through OpenCode like the others; pinned it does not.
+  assert.deepEqual(outdatedTargets(list, isPinnedOsbPlugin), ['github:dtvnpoc/wakacode#main', 'github:dtvnpoc/osbplugin#main'])
+  assert.equal(isPinnedOsbPlugin('github:dtvnpoc/osbplugin#v0.2.127'), true)
 })

@@ -16,7 +16,7 @@ The standalone installer requires Node.js 20 or newer and has no npm dependencie
 npx --yes @thedtvn/osb-setup@latest --host https://manager.example.com --sync
 ```
 
-It installs the plugin release that matches the installer. For GitHub installation without the npm registry:
+It writes `github:dtvnpoc/osbplugin#main`, so the manager's Plugin updates (or OpenCode's own plugin update) keep it current. For GitHub installation without the npm registry:
 
 ```sh
 npx --yes --package=https://github.com/dtvnpoc/osbplugin/releases/download/v0.2.125/thedtvn-osb-setup-0.2.125.tgz -- setup-osb --host https://manager.example.com --sync
@@ -38,7 +38,7 @@ of the previous file in `~/.osbplugin/backups/` (not in the config folder):
 {
   "plugins": [
     {
-      "package": "github:dtvnpoc/osbplugin#v0.2.125",
+      "package": "github:dtvnpoc/osbplugin#main",
       "options": {
         "host": "https://manager.example.com",
         "sync": true,

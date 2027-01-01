@@ -4,9 +4,10 @@
  * - Branch specs such as `github:owner/repo#main` and npm ranges: OpenCode's own
  *   `plugin.check` marks them `outdated` and `plugin.update` installs and
  *   reloads them in place.
- * - This plugin is pinned to a release tag (`#v0.2.123`), which OpenCode never
- *   reports as outdated: its config entry is moved to the newest tag the
- *   manager offers. OpenCode watches the config and loads the new version.
+ * - This plugin on a branch (`#main`, what setup writes) updates like any
+ *   other branch spec. Pinned to a release tag (`#v0.2.123`, older setups),
+ *   OpenCode never reports it as outdated: its config entry is moved to the
+ *   newest tag the manager offers. OpenCode watches the config and reloads.
  */
 import { applyEdits, modify, parse } from 'jsonc-parser'
 import { readFile, rename, writeFile } from 'node:fs/promises'
@@ -105,3 +106,6 @@ export async function selfUpdate(tag: string, files = configFiles()): Promise<Up
 }
 
 export const isOsbPlugin = (target: string) => /(?:^|[\\/:])osbplugin(?:[@#\\/.]|$)/i.test(target)
+
+/** This plugin pinned to a release tag: moved by `selfUpdate`, never by OpenCode's update. */
+export const isPinnedOsbPlugin = (target: string) => OSB.test(target)
