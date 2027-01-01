@@ -50,7 +50,7 @@ export class NetworkCalls {
   closed(): void {
     for (const [id, call] of this.pending) {
       clearTimeout(call.timer)
-      call.reject(new Error('Lost the connection to OSB Manager; the remote task may still be running'))
+      call.reject(new Error('Lost the connection to OSB Manager; the remote task may still be running, and you get a message here when it ends'))
       this.pending.delete(id)
     }
   }
@@ -74,6 +74,9 @@ type Task = {
   status: string
   result?: string | null
   link: string
+  /** The manager will post into this session when the task ends. */
+  notify?: boolean
+  permissions?: { id: string; action: string; resources?: string[]; message?: string }[]
 }
 
 export function describeDevices(list: Device[]): string {
@@ -95,8 +98,26 @@ export function describeDevices(list: Device[]): string {
 
 export function describeTask(task: Task): string {
   const head = `Task ${task.task} on ${task.device}${task.agent ? ` (${task.agent})` : ''}: ${task.status}`
-  const body = task.result ? `\n\n${task.result}` : task.status === 'running' ? '\n\nStill running. Check with osb_remote_status.' : ''
-  return `${head}\nSession: ${task.link}${body}`
+  const body = task.result ? `\n\n${task.result}` : ''
+  const requests = (task.permissions ?? []).map((r) =>
+    [
+      `\n\nWaiting for your permission (request ${r.id}): ${r.action}`,
+      ...(r.resources ?? []).map((resource) => `  ${resource}`),
+      ...(r.message ? [r.message] : []),
+    ].join('\n'),
+  )
+  if (requests.length) {
+    requests.push(
+      '\n\nAnswer with osb_remote_permission: allow it once only if the task you gave needs it, otherwise reject it and say why.',
+    )
+  }
+  const next =
+    task.status !== 'running'
+      ? ''
+      : task.notify
+        ? '\n\nStill running. You get a message here when it ends or needs a permission; do not poll.'
+        : '\n\nStill running. Check with osb_remote_status.'
+  return `${head}\nSession: ${task.link}${body}${requests.join('')}${next}`
 }
 
 const text = (content: string) => ({ content })
@@ -121,7 +142,24 @@ export function taskInput(raw: unknown) {
   }
 }
 
-/** Registers the three tools; they answer through `send`. */
+/** `osb_remote_permission` input. */
+export function permissionInput(raw: unknown) {
+  const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const id = (key: string) => {
+    const value = input[key]
+    if (typeof value !== 'string' || !value || value.length > 100) throw new Error(`Invalid ${key}`)
+    return value
+  }
+  if (input.decision !== 'once' && input.decision !== 'reject') throw new Error('The decision is once or reject')
+  return {
+    task: id('task'),
+    request: id('request'),
+    decision: input.decision,
+    message: typeof input.message === 'string' ? input.message.slice(0, 2000) : undefined,
+  }
+}
+
+/** Registers the tools; they answer through `send`. */
 export async function registerNetworkTools(ctx: Context, send: () => Send | null) {
   const call = async <T>(method: string, params: Record<string, unknown>, timeoutMs = 30_000) => {
     const fn = send()
@@ -145,7 +183,8 @@ export async function registerNetworkTools(ctx: Context, send: () => Send | null
         'Run a task on another computer (e.g. the server a project is deployed on) as a session there: its own files, ' +
         'tools and agents, with the rights an admin granted. Give a complete, self-contained prompt; the remote agent ' +
         'sees nothing of this conversation. Waits for the final reply (up to 30 min) unless background is true, which ' +
-        'returns a task id for osb_remote_status. Pass task to send a follow-up in the same remote session. ' +
+        'returns a task id at once; you get a message here when that task ends, so do not poll. If the remote agent needs ' +
+        'a permission, you are asked and answer with osb_remote_permission. Pass task to send a follow-up in the same remote session. ' +
         'Start several background tasks to work on several devices at once.',
       input: {
         type: 'object',
@@ -159,10 +198,14 @@ export async function registerNetworkTools(ctx: Context, send: () => Send | null
         required: ['prompt'],
         additionalProperties: false,
       },
-      execute: async (raw) => {
+      execute: async (raw, context) => {
         const input = taskInput(raw)
         if (!input.task && !input.device) throw new Error('Name the device (see osb_devices), or pass task to continue one')
-        const result = await call<Task>('network.task', { ...input }, input.background ? 60_000 : WAIT_MS)
+        const result = await call<Task>('network.task', {
+          ...input,
+          // Nobody hears a later message in an automation's run.
+          session: context.automation ? undefined : context.sessionID,
+        }, input.background ? 60_000 : WAIT_MS)
         return text(describeTask(result))
       },
     })
@@ -180,6 +223,29 @@ export async function registerNetworkTools(ctx: Context, send: () => Send | null
         const task = (raw as { task?: unknown } | null)?.task
         if (typeof task !== 'string' || !task || task.length > 64) throw new Error('Invalid task')
         return text(describeTask(await call<Task>('network.status', { task }, 60_000)))
+      },
+    })
+    tools.add({
+      name: 'osb_remote_permission',
+      options: { codemode: false },
+      description:
+        'Answer a permission request from a task you started with osb_remote_task. Allow only what that task needs; ' +
+        'ask the user first when the action is destructive and they did not ask for it.',
+      input: {
+        type: 'object',
+        properties: {
+          task: { type: 'string', description: 'The task id' },
+          request: { type: 'string', description: 'The permission request id' },
+          decision: { type: 'string', enum: ['once', 'reject'] },
+          message: { type: 'string', description: 'With reject: why, and what the remote agent should do instead' },
+        },
+        required: ['task', 'request', 'decision'],
+        additionalProperties: false,
+      },
+      execute: async (raw) => {
+        const input = permissionInput(raw)
+        const task = await call<Task>('network.permission', input, 60_000)
+        return text(`${input.decision === 'once' ? 'Allowed once' : 'Rejected'}.\n${describeTask(task)}`)
       },
     })
   })

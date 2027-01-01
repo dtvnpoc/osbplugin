@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { NetworkCalls, describeDevices, describeTask, taskInput } from './network.js'
+import { NetworkCalls, describeDevices, describeTask, taskInput, permissionInput } from './network.js'
 
 test('requests are answered by id, and fail when the socket closes', async () => {
   const sent: any[] = []
@@ -39,4 +39,20 @@ test('descriptions read well for the model', () => {
   assert.match(list, /agents: fixer; read-only files, can run commands; folder \/srv\/shop/)
   assert.match(describeDevices([]), /No other devices/)
   assert.match(describeTask({ task: 'rt_1', device: 'prod', agent: '', status: 'running', link: 'https://m/c/c2/s/s' }), /Still running/)
+})
+
+test('a running task says how the agent hears back', () => {
+  const task = { task: 'rt_1', device: 'prod', agent: '', status: 'running', link: 'https://m/c/c2/s/s' }
+  assert.match(describeTask(task), /osb_remote_status/)
+  assert.match(describeTask({ ...task, notify: true }), /You get a message here/)
+  const asking = describeTask({ ...task, notify: true, permissions: [{ id: 'per_1', action: 'shell', resources: ['ls'] }] })
+  assert.match(asking, /request per_1\): shell\n {2}ls/)
+  assert.match(asking, /osb_remote_permission/)
+})
+
+test('a permission answer is once or reject', () => {
+  assert.deepEqual(permissionInput({ task: 'rt_1', request: 'per_1', decision: 'once' }), {
+    task: 'rt_1', request: 'per_1', decision: 'once', message: undefined,
+  })
+  assert.throws(() => permissionInput({ task: 'rt_1', request: 'per_1', decision: 'always' }), /once or reject/)
 })
