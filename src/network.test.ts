@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { NetworkCalls, describeDevices, describeTask, taskInput, permissionInput } from './network.js'
+import { NetworkCalls, describeDevices, describeTask, taskInput, GuideCache, networkGuide, permissionInput } from './network.js'
 
 test('requests are answered by id, and fail when the socket closes', async () => {
   const sent: any[] = []
@@ -55,4 +55,36 @@ test('a permission answer is once or reject', () => {
     task: 'rt_1', request: 'per_1', decision: 'once', message: undefined,
   })
   assert.throws(() => permissionInput({ task: 'rt_1', request: 'per_1', decision: 'always' }), /once or reject/)
+})
+
+const device = (id: string, over = {}) => ({
+  device: id, id, online: true, agents: [], edit: false, shell: false, directory: '', note: '', ...over,
+})
+
+test('the guide names linked devices, and is empty without any', () => {
+  assert.equal(networkGuide([]), '')
+  const guide = networkGuide([device('prod', { shell: true, note: 'Shop server' }), device('nas')])
+  assert.match(guide, /- prod \(id prod\): run commands; Shop server\n- nas \(id nas\): read only/)
+  assert.equal(guide, networkGuide([device('prod', { shell: true, note: 'Shop server', online: false }), device('nas')]))
+  assert.match(networkGuide(Array.from({ length: 20 }, (_, i) => device(`d${i}`))), /and 5 more/)
+})
+
+test('the guide is cached, survives failures and never blocks for long', async () => {
+  let calls = 0
+  let fail = false
+  const cache = new GuideCache(async () => {
+    calls++
+    if (fail) throw new Error('offline')
+    return [device('prod')]
+  }, 20)
+  assert.match(await cache.get(), /prod/)
+  await cache.get()
+  assert.equal(calls, 1)
+  fail = true
+  await new Promise((r) => setTimeout(r, 30))
+  await cache.get()
+  await new Promise((r) => setTimeout(r, 5))
+  assert.match(await cache.get(), /prod/)
+  assert.equal(calls, 2)
+  assert.equal(await new GuideCache(() => new Promise(() => undefined), 20, 10).get(), '')
 })

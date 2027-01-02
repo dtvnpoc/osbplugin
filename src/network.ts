@@ -11,6 +11,8 @@ type Context = Plugin.Context
 type Send = (method: string, params: Record<string, unknown>, timeoutMs: number) => Promise<unknown>
 
 const WAIT_MS = 31 * 60_000
+/** Devices named in the system prompt; `osb_devices` lists all. */
+const GUIDE_DEVICES = 15
 
 /** Pending `network.request` frames by id, answered by `network.reply`. */
 export class NetworkCalls {
@@ -120,6 +122,67 @@ export function describeTask(task: Task): string {
   return `${head}\nSession: ${task.link}${body}${requests.join('')}${next}`
 }
 
+/**
+ * The system prompt part: what the tools are for and how a task runs. Online
+ * state is left out, since a prompt that changes loses the provider's cache.
+ */
+export function networkGuide(list: Device[]): string {
+  if (!list.length) return ''
+  const shown = list.slice(0, GUIDE_DEVICES).map((d) => {
+    const rights = [d.edit ? 'edit files' : '', d.shell ? 'run commands' : ''].filter(Boolean).join(', ') || 'read only'
+    return `- ${d.device} (id ${d.id}): ${rights}${d.note ? `; ${d.note}` : ''}`
+  })
+  if (list.length > shown.length) shown.push(`- and ${list.length - shown.length} more: call osb_devices`)
+  return [
+    '# Other computers (OSB Manager)',
+    'You can hand work to an agent on these computers:',
+    ...shown,
+    '',
+    'Use them when the work belongs there (its files, services, logs or deployment). Your own file and shell tools only reach this computer.',
+    '1. osb_devices: who is online, and the agents, rights and folder you have there.',
+    '2. osb_remote_task: start the work. The remote agent sees nothing of this conversation, so give the goal, paths, limits and what to report back. Set background: true for long work or several computers at once.',
+    '3. A background task posts its result here when it ends. Go on with other work or end your turn; do not poll. osb_remote_status is for when the user asks.',
+    '4. If a task asks for a permission, answer with osb_remote_permission: once if the task needs it, otherwise reject with a reason. Ask the user first when it is destructive and they did not ask for it.',
+    '5. For a follow-up, call osb_remote_task with task set to the earlier id; that agent keeps its context.',
+  ].join('\n')
+}
+
+/**
+ * Keeps the guide at hand without slowing model requests: the first one waits
+ * briefly for the device list, later ones use the last list while it refreshes.
+ */
+export class GuideCache {
+  private guide = ''
+  private at = -Infinity
+  private loading: Promise<void> | null = null
+
+  constructor(
+    private readonly load: () => Promise<Device[]>,
+    private readonly ttl = 60_000,
+    private readonly patience = 2_000,
+  ) {}
+
+  async get(): Promise<string> {
+    const first = this.at === -Infinity
+    if (!this.loading && Date.now() - this.at > this.ttl) {
+      this.loading = this.load()
+        .then((list) => void (this.guide = networkGuide(list)))
+        // Offline, or a manager without the agent network: keep what we had.
+        .catch(() => undefined)
+        .finally(() => {
+          this.at = Date.now()
+          this.loading = null
+        })
+    }
+    if (first && this.loading) {
+      let timer: NodeJS.Timeout | undefined
+      await Promise.race([this.loading, new Promise((done) => (timer = setTimeout(done, this.patience)))])
+      clearTimeout(timer)
+    }
+    return this.guide
+  }
+}
+
 const text = (content: string) => ({ content })
 
 /** Tool input arrives unchecked: only known fields, with their types. */
@@ -159,14 +222,21 @@ export function permissionInput(raw: unknown) {
   }
 }
 
-/** Registers the tools; they answer through `send`. */
+/** Registers the tools and their system prompt part; they answer through `send`. */
 export async function registerNetworkTools(ctx: Context, send: () => Send | null) {
   const call = async <T>(method: string, params: Record<string, unknown>, timeoutMs = 30_000) => {
     const fn = send()
     if (!fn) throw new Error('Not connected to OSB Manager')
     return (await fn(method, params, timeoutMs)) as T
   }
-  return ctx.tool.transform((tools) => {
+  const guide = new GuideCache(() => call<Device[]>('network.devices', {}, 10_000))
+  const prompt = await ctx.session.hook('context', async (input) => {
+    // Agents that may not use the tools don't read about them.
+    if (!input.tools.osb_remote_task) return
+    const part = await guide.get()
+    if (part) input.system.push({ type: 'text', text: part })
+  })
+  const tools = await ctx.tool.transform((tools) => {
     tools.add({
       name: 'osb_devices',
       options: { codemode: false },
@@ -249,4 +319,10 @@ export async function registerNetworkTools(ctx: Context, send: () => Send | null
       },
     })
   })
+  return {
+    async dispose() {
+      await prompt.dispose()
+      await tools.dispose()
+    },
+  }
 }
