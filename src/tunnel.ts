@@ -20,7 +20,10 @@ export const KIND = {
 } as const
 
 export const MAX_DATA = 64 * 1024
+/** DATA in flight per stream without credit, unless the manager accepts more. */
 export const WINDOW = 256 * 1024
+/** Accepted from, and at most sent to, a manager that names its `window`. */
+export const BIG_WINDOW = 2 * 1024 * 1024
 export const MAX_STREAMS = 64
 export const MAX_REQUEST_BODY = 64 * 1024 * 1024
 const MAX_MESSAGE = (1 << 20) + 5
@@ -233,6 +236,10 @@ export function attachTunnel(
   signal: AbortSignal,
 ): void {
   const { ticket } = frame
+  const dataWindow =
+    typeof frame.window === 'number' && frame.window >= WINDOW
+      ? Math.min(Math.floor(frame.window), BIG_WINDOW)
+      : WINDOW
   if (typeof ticket !== 'string' || !/^[a-f0-9]{64}$/i.test(ticket) || signal.aborted) return
 
   const relay = new WebSocket(url, {
@@ -240,6 +247,7 @@ export function attachTunnel(
       Authorization: `Bearer ${bearer}`,
       'x-osb-ticket': ticket,
       'x-osb-plugin': PLUGIN_VERSION,
+      'x-osb-tunnel-window': String(dataWindow),
     },
     handshakeTimeout: 10_000,
     maxPayload: MAX_MESSAGE,
@@ -317,7 +325,7 @@ export function attachTunnel(
       if (!body || body.ended) return finish(id, 'protocol')
       body.received += payload.length
       if (body.received > MAX_REQUEST_BODY) return finish(id, 'too_large')
-      if (payload.length > MAX_DATA || body.queued + payload.length > WINDOW)
+      if (payload.length > MAX_DATA || body.queued + payload.length > dataWindow)
         return finish(id, 'flow_control')
       // Nobody reads it any more: credit it so the manager's upload finishes.
       if (body.cancelled)
@@ -523,7 +531,7 @@ export function attachTunnel(
 
   /** Waits until the manager has room for `size` more bytes of this stream. */
   async function room(stream: Stream, size: number) {
-    while (!stream.done && stream.outstanding + size > WINDOW)
+    while (!stream.done && stream.outstanding + size > dataWindow)
       await new Promise<void>((resolve) => (stream.wake = resolve))
     stream.wake = undefined
     while (!stream.done && relay.bufferedAmount > MAX_BUFFERED)

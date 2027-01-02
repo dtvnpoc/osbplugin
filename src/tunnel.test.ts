@@ -10,6 +10,7 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import {
   KIND,
   MAX_DATA,
+  BIG_WINDOW,
   WINDOW,
   attachTunnel,
   checkRequestPath,
@@ -124,6 +125,7 @@ type Seen = { method: string; url: string; headers: IncomingMessage['headers']; 
 async function harness(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
   onSocket?: (socket: WebSocket, req: IncomingMessage) => void,
+  window?: number,
 ) {
   const root = await mkdtemp(join(tmpdir(), 'osb-tunnel-'))
   const seen: Seen[] = []
@@ -178,6 +180,7 @@ async function harness(
       upgrade.authorization = req.headers.authorization
       upgrade.ticket = req.headers['x-osb-ticket'] as string
       upgrade.plugin = req.headers['x-osb-plugin'] as string
+      upgrade.window = req.headers['x-osb-tunnel-window'] as string
       socket.on('message', (data: Buffer) => {
         frames.push(decodeFrame(data)!)
         for (const w of waiters) w()
@@ -190,7 +193,7 @@ async function harness(
   attachTunnel(
     `ws://127.0.0.1:${(manager.address() as AddressInfo).port}`,
     'client-token',
-    { type: 'tunnel.open', ticket: TICKET },
+    { type: 'tunnel.open', ticket: TICKET, ...(window ? { window } : {}) },
     abort.signal,
   )
   const socket = await connected
@@ -581,5 +584,20 @@ test('WebSocket: local messages beyond the window wait for credit', async () => 
     await closed
   } finally {
     await h.cleanup()
+  }
+})
+
+test('a manager that names its window gets more in flight, up to the limit', async () => {
+  for (const [window, expected] of [[BIG_WINDOW * 4, BIG_WINDOW], [undefined, WINDOW]] as const) {
+    const h = await harness((_req, res) => res.end(Buffer.alloc(BIG_WINDOW * 2, 1)), undefined, window)
+    try {
+      assert.equal(h.upgrade.window, String(expected))
+      h.request(1, 'GET', '/api/blob')
+      await h.until(() => h.body(1).length > expected - MAX_DATA, 'window filled')
+      await sleep(200)
+      assert.ok(h.body(1).length <= expected && !h.ended(1), `stops at ${expected}`)
+    } finally {
+      await h.cleanup()
+    }
   }
 })
